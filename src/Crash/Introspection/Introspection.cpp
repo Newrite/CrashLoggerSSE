@@ -86,7 +86,7 @@ namespace Crash::Introspection::SSE
 				std::string handleString;
 				if (a_skyrimVm) {
 					RE::BSFixedString handle;
-					a_skyrimVm->GetHandlePolicy().ConvertHandleToString(obj->GetHandle(), handle);
+					a_skyrimVm->GetVMRuntimeData().handlePolicy.ConvertHandleToString(obj->GetHandle(), handle);
 					if (handle.c_str() && handle[0]) {
 						handleString = handle.c_str();
 					}
@@ -2055,7 +2055,7 @@ namespace Crash::Introspection::SSE
 			const void* a_ptr, int tab_depth = 0) noexcept
 		{
 			const auto object = static_cast<const value_type*>(a_ptr);
-			const auto& handlePolicy = RE::SkyrimVM::GetSingleton()->GetHandlePolicy();
+			const auto& handlePolicy = RE::SkyrimVM::GetSingleton()->GetVMRuntimeData().handlePolicy;
 			const auto datahandler = RE::TESDataHandler::GetSingleton();
 			try {
 				auto currentStackFrame = object->stack->top;  // get stack from BSScript::Internal::CodeTasklet (or get stack directly if it's a stack object
@@ -2081,11 +2081,11 @@ namespace Crash::Introspection::SSE
 					auto traceFormatString = "{:\t>{}}[{}].{}.{}() - \"{}\" Line {}\n";  // Same format in Papyrus logs
 					std::string lineTrace = "";
 					if (function.get()->GetIsNative()) {
-						lineTrace = fmt::format(fmt::runtime(traceFormatString), "", tab_depth, objectInstanceString, functionObjecTypeName, functionName, sourceFileName, "?"sv);
+						lineTrace = fmt::format(fmt::runtime(traceFormatString), "", tab_depth, objectInstanceString.c_str(), functionObjecTypeName.c_str(), functionName.c_str(), sourceFileName.c_str(), "?"sv);
 					} else {
 						std::uint32_t lineNumber;
 						function.get()->TranslateIPToLineNumber(currentStackFrame->instructionPointer, lineNumber);
-						lineTrace = fmt::format(fmt::runtime(traceFormatString), "", tab_depth, objectInstanceString, functionObjecTypeName, functionName, sourceFileName, std::to_string(lineNumber));
+						lineTrace = fmt::format(fmt::runtime(traceFormatString), "", tab_depth, objectInstanceString.c_str(), functionObjecTypeName.c_str(), functionName.c_str(), sourceFileName.c_str(), std::to_string(lineNumber));
 					}
 					stackTrace = stackTrace + lineTrace;
 					currentStackFrame = currentStackFrame->previousFrame;
@@ -2959,7 +2959,7 @@ namespace Crash::Introspection
 		class HeapPointer
 		{
 		public:
-			HeapPointer(const void* a_ptr, const Heap::HeapInfo& a_info) noexcept :
+			HeapPointer(const void* a_ptr, const Heap::HeapInfo& a_info) :
 				_ptr(a_ptr),
 				_info(a_info)
 			{}
@@ -3080,11 +3080,15 @@ namespace Crash::Introspection
 			if (auto str = analyze_string(a_ptr); str) {
 				return *std::move(str);
 			}
+			// Image addresses are not Windows heap allocations; preserve module annotations.
+			if (get_module_for_pointer(a_ptr, a_modules)) {
+				return make_result<Pointer>(a_ptr, a_modules);
+			}
 
 			// Check if pointer is in a heap allocation
 			// Wrap in try-catch since analyze_heap_pointer can throw (e.g., OOM during crash)
 			try {
-				if (auto heap_info = Heap::analyze_heap_pointer(a_ptr); heap_info) {
+				if (auto heap_info = Heap::analyze_heap_pointer(a_ptr); heap_info && heap_info->heap_base) {
 					return make_result<HeapPointer>(a_ptr, *heap_info);
 				}
 			} catch (...) {

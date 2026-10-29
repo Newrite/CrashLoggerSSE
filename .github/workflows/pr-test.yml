@@ -8,15 +8,16 @@ on:
       - 'src/**/*.h'
       - 'src/**/*.hpp'
       # Build configuration
-      - 'CMakeLists.txt'
-      - 'cmake/**'
-      - 'CMakePresets.json'
+      - 'xmake.lua'
+      - 'xmake/**'
       # Dependencies
-      - 'vcpkg.json'
       - '.gitmodules'
       - 'extern/**'
       # Build scripts
       - 'scripts/**'
+      - 'tools/dumpwriter/**'
+      - 'tools/symbol-formatting/**'
+      - 'tools/native-crash/**'
       # CI workflows that affect build
       - '.github/workflows/build-reusable.yml'
       - '.github/workflows/pr-test.yml'
@@ -39,6 +40,6 @@ jobs:
     permissions:
       contents: read
     with:
-      preset: Release-MSVC
+      mode: releasedbg
       upload-artifact: false
     # No `secrets:` block — intentional: keeps fork PRs in a zero-secret context.

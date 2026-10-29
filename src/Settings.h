@@ -17,6 +17,12 @@ public:
 		std::string symcache{ "" };
 		std::string crashDirectory{ "" };
 		bool crashLogWriteMinidump{ false };
+		std::string dumpMode{ "mini" };
+		bool fullDumpIncludeMappedMemory{ false };
+		bool verbosePdbOutput{ false };
+		bool moduleFileHashes{ true };
+		bool enableTestCrash{ false };
+		bool enableObjectInvestigation{ true };
 		int maxCrashLogs{ 20 };
 		int maxMinidumps{ 1 };
 

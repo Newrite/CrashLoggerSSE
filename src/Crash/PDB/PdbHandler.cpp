@@ -3,6 +3,7 @@
 
 #pragma once
 #include "PdbHandler.h"
+#include "SymbolFormatting.h"
 #include "Settings.h"
 #include <DbgHelp.h>
 #include <atlcomcli.h>
@@ -116,59 +117,7 @@ namespace Crash
 
 		[[nodiscard]] std::string demangle(const std::wstring& mangled)
 		{
-			// Early return for non-mangled names (Microsoft mangled names start with '?')
-			if (mangled.empty() || mangled[0] != L'?') {
-				return utf16_to_utf8(mangled);
-			}
-
-			static std::mutex demangle_mutex;
-			std::lock_guard lock{ demangle_mutex };
-
-			// Use a larger buffer for complex names
-			std::array<wchar_t, 0x2000> buffer{ L'\0' };
-
-			const auto length = UnDecorateSymbolNameW(
-				mangled.c_str(),
-				buffer.data(),
-				static_cast<DWORD>(buffer.size()),
-				UNDNAME_COMPLETE |                    // Full demangling
-					UNDNAME_NO_LEADING_UNDERSCORES |  // Remove leading underscores
-					UNDNAME_NO_MS_KEYWORDS |          // Remove MS-specific keywords
-					//UNDNAME_NO_FUNCTION_RETURNS |     // Don't show function return types
-					UNDNAME_NO_ALLOCATION_MODEL |     // Remove allocation model
-					UNDNAME_NO_ALLOCATION_LANGUAGE |  // Remove allocation language
-					UNDNAME_NO_THISTYPE |             // Don't show 'this' type
-					UNDNAME_NO_ACCESS_SPECIFIERS |    // Remove public/private/protected
-					UNDNAME_NO_THROW_SIGNATURES |     // Remove throw specifications
-					UNDNAME_NO_RETURN_UDT_MODEL |     // Remove return UDT model
-					static_cast<DWORD>(0x8000));      // Disable enum/class/struct/union prefix
-
-			// Check if demangling succeeded
-			if (length == 0 || buffer[0] == L'\0') {
-				return utf16_to_utf8(mangled);  // Failed, return original
-			}
-
-			// Ensure proper null termination
-			if (length < buffer.size()) {
-				buffer[length] = L'\0';
-			}
-
-			std::wstring demangled{ buffer.data() };
-
-			// Trim whitespace
-			demangled.erase(0, demangled.find_first_not_of(L" \t\r\n"));
-			demangled.erase(demangled.find_last_not_of(L" \t\r\n") + 1);
-
-			// Check for failed demangling indicators
-			if (demangled.empty() ||
-				demangled == L"<unknown>" ||
-				demangled == L"UNKNOWN" ||
-				demangled.starts_with(L"??")) {
-				return utf16_to_utf8(mangled);
-			}
-
-			// For crash analysis, show both demangled and original
-			return utf16_to_utf8(demangled) + " [" + utf16_to_utf8(mangled) + "]";
+			return utf16_to_utf8(detail::function_name(mangled, Settings::GetSingleton()->GetDebug().verbosePdbOutput));
 		}
 
 		// Overload for std::string (narrow string) - now handles RTTI and MSVC symbols
@@ -203,40 +152,7 @@ namespace Crash
 					return mangled;
 				}
 			} else if (mangled[0] == '?') {
-				// MSVC symbol name
-				static std::mutex demangle_mutex;
-				std::lock_guard lock{ demangle_mutex };
-				std::array<char, 0x2000> buffer{ '\0' };
-				const auto length = UnDecorateSymbolName(
-					mangled.c_str(),
-					buffer.data(),
-					static_cast<DWORD>(buffer.size()),
-					UNDNAME_COMPLETE |
-						UNDNAME_NO_LEADING_UNDERSCORES |
-						UNDNAME_NO_MS_KEYWORDS |
-						UNDNAME_NO_ALLOCATION_MODEL |
-						UNDNAME_NO_ALLOCATION_LANGUAGE |
-						UNDNAME_NO_THISTYPE |
-						UNDNAME_NO_ACCESS_SPECIFIERS |
-						UNDNAME_NO_THROW_SIGNATURES |
-						UNDNAME_NO_RETURN_UDT_MODEL |
-						static_cast<DWORD>(0x8000));
-				if (length == 0 || buffer[0] == '\0') {
-					return mangled;  // Failed, return original
-				}
-				if (length < buffer.size()) {
-					buffer[length] = '\0';
-				}
-				std::string demangled{ buffer.data() };
-				demangled.erase(0, demangled.find_first_not_of(" \t\r\n"));
-				demangled.erase(demangled.find_last_not_of(" \t\r\n") + 1);
-				if (demangled.empty() ||
-					demangled == "<unknown>" ||
-					demangled == "UNKNOWN" ||
-					demangled.starts_with("??")) {
-					return mangled;
-				}
-				return demangled + " [" + mangled + "]";
+				return demangle(utf8_to_utf16(mangled));
 			} else {
 				return mangled;
 			}
@@ -252,79 +168,44 @@ namespace Crash
 
 		std::string processSymbol(IDiaSymbol* a_symbol, IDiaSession* a_session, const DWORD& a_rva, std::string_view& a_name, uintptr_t& a_offset, std::string& a_result)
 		{
-			BSTR name;
-			a_symbol->get_name(&name);
+			CComBSTR name;
+			if (a_symbol->get_name(&name) != S_OK || !name)
+				return a_result;
+			const auto demangledName = demangle(bstr_to_wstring(name));
+			DWORD rva = a_rva;
+			if (!rva)
+				a_symbol->get_relativeVirtualAddress(&rva);
 
-			// Demangle the symbol name
-			std::string demangledName = demangle(bstr_to_wstring(name));
-
-			DWORD rva;
-			if (a_rva == 0)
-				a_symbol->get_relativeVirtualAddress(&rva);  // find rva if not provided
-			else
-				rva = a_rva;
-
-			ULONGLONG length = 0;
-			if (a_symbol->get_length(&length) == S_OK) {
-				IDiaEnumLineNumbers* lineNums[100];
-				if (a_session->findLinesByRVA(rva, length, lineNums) == S_OK) {
-					auto& lineNumsPtr = lineNums[0];
-					CComPtr<IDiaLineNumber> line;
-					IDiaLineNumber* lineNum;
-					ULONG fetched = 0;
-					bool found_source = false;
-					bool found_line = false;
-
-					for (uint8_t i = 0; i < 5; ++i) {
-						if (lineNumsPtr->Next(i, &lineNum, &fetched) == S_OK && fetched == 1) {
-							found_source = false;
-							found_line = false;
-							DWORD sline;
-							IDiaSourceFile* srcFile;
-							BSTR fileName = nullptr;
-							std::string convertedFileName;
-
-							if (lineNum->get_sourceFile(&srcFile) == S_OK) {
-								BSTR fileName;
-								srcFile->get_fileName(&fileName);
-								convertedFileName = ConvertBSTRToMBS(fileName);
-								found_source = true;
-							}
-
-							if (lineNum->get_lineNumber(&sline) == S_OK)
-								found_line = true;
-
-							if (found_source && found_line)
-								a_result += fmt::format(" {}:{} {}", convertedFileName, +sline ? (uint64_t)sline : 0, demangledName);
-							else if (found_source)
-								a_result += fmt::format(" {} {}", convertedFileName, demangledName);
-							else if (found_line)
-								a_result += fmt::format(" unk_:{} {}", +sline ? (uint64_t)sline : 0, demangledName);
-						}
-					}
-
-					if (!found_source && !found_line) {
-						auto sRva = fmt::format("{:X}", rva);
-						bool is_annotated = demangledName.find('[') != std::string::npos;
-						if (!is_annotated) {
-							if (demangledName.ends_with(sRva))
-								sRva = "";
-							else
-								sRva = "_" + sRva;
-						} else {
-							sRva.clear();
-						}
-
-						a_result += fmt::format(" {}{}", demangledName, sRva);
-					}
+			// Resolve this instruction only. Enumerating the entire function's lines can
+			// repeat the symbol with unrelated source locations from later instructions.
+			CComPtr<IDiaEnumLineNumbers> lines;
+			CComPtr<IDiaLineNumber> line;
+			ULONG fetched{};
+			std::string source;
+			DWORD number{};
+			if (a_session->findLinesByRVA(rva, 1, &lines) == S_OK && lines &&
+				lines->Next(1, &line, &fetched) == S_OK && fetched == 1 && line) {
+				CComPtr<IDiaSourceFile> file;
+				CComBSTR filename;
+				if (line->get_sourceFile(&file) == S_OK && file &&
+					file->get_fileName(&filename) == S_OK && filename) {
+					source = detail::source_path(ConvertBSTRToMBS(filename), Settings::GetSingleton()->GetDebug().verbosePdbOutput);
 				}
+				line->get_lineNumber(&number);
 			}
-
-			if (a_result.empty())
-				logger::info("No symbol found for {}+{:07X}"sv, a_name, a_offset);
-			else
-				logger::info("Symbol returning: {}", a_result);
-
+			if (!source.empty()) {
+				a_result = number ? fmt::format("{}:{} {}", source, number, demangledName) : fmt::format("{} {}", source, demangledName);
+			} else if (number) {
+				a_result = fmt::format("unk_:{} {}", number, demangledName);
+			} else {
+				a_result = demangledName;
+				// Keep synthetic Skyrim/PDB names' address annotation, without adding it
+				// to real decorated functions simply because source lines are unavailable.
+				const auto address = fmt::format("{:X}", rva);
+				if (name[0] != L'?' && !a_result.empty() && !a_result.ends_with(address))
+					a_result += "_" + address;
+			}
+			logger::info("Symbol for {}+{:07X}: {}", a_name, a_offset, a_result);
 			return a_result;
 		}
 
@@ -752,7 +633,8 @@ namespace Crash
 
 			CComPtr<IDiaSymbol> publicSymbol;
 			if (session.pSession->findSymbolByRVA(rva, SymTagEnum::SymTagPublicSymbol, &publicSymbol) == S_OK) {
-				auto publicResult = processSymbol(publicSymbol, session.pSession, rva, a_name, a_offset, result);
+				std::string publicResult;
+				processSymbol(publicSymbol, session.pSession, rva, a_name, a_offset, publicResult);
 
 				// Log the public result (already demangled in processSymbol)
 				logger::info("Public symbol found for {}+{:07X}: {}", a_name, a_offset, publicResult);
@@ -761,15 +643,16 @@ namespace Crash
 				CComPtr<IDiaSymbol> privateSymbol;
 				if (publicSymbol->get_targetRelativeVirtualAddress(&privateRva) == S_OK &&
 					session.pSession->findSymbolByRVA(privateRva, SymTagEnum::SymTagFunction, &privateSymbol) == S_OK) {
-					auto privateResult = processSymbol(privateSymbol, session.pSession, privateRva, a_name, a_offset, result);
+					std::string privateResult;
+					processSymbol(privateSymbol, session.pSession, privateRva, a_name, a_offset, privateResult);
 
 					// Log the private result (already demangled in processSymbol)
 					logger::info("Private symbol found for {}+{:07X}: {}", a_name, a_offset, privateResult);
 
 					// Combine results
-					if (!privateResult.empty() && !publicResult.empty()) {
-						result = fmt::format("{}\t{}", privateResult, publicResult);
-					} else if (!privateResult.empty()) {
+					if (Settings::GetSingleton()->GetDebug().verbosePdbOutput && !privateResult.empty() && !publicResult.empty() && privateResult != publicResult) {
+						result = fmt::format("{} => {}", publicResult, privateResult);
+					} else if (publicResult.empty()) {
 						result = privateResult;
 					} else {
 						result = publicResult;

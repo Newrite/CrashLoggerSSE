@@ -1,6 +1,7 @@
 #include "Crash/CrashHandler.h"
 
 #include "Crash/Analysis.h"
+#include "Crash/MemoryInvestigation.h"
 #include "Crash/CommonHeader.h"
 #include "Crash/CppException.h"
 #include "Crash/GameState.h"
@@ -340,7 +341,7 @@ namespace Crash
 		const auto format = "\t[{:>"s + get_size_string(_frames.size()) + "}] 0x{:X}"s;
 
 		for (std::size_t i = 0; i < _frames.size(); ++i) {
-			a_log.critical(fmt::runtime(format), i, reinterpret_cast<std::uintptr_t>(_frames[i].address()));
+			a_log.critical("{}", fmt::format(fmt::runtime(format), i, reinterpret_cast<std::uintptr_t>(_frames[i].address())));
 		}
 	}
 
@@ -415,7 +416,7 @@ namespace Crash
 				name(std::move(section_name)) {}
 		};
 
-		[[nodiscard]] std::string get_file_md5(const std::filesystem::path& filepath)
+		[[nodiscard]] std::string get_file_hash(const std::filesystem::path& filepath, ALG_ID algorithm)
 		{
 			const auto get_error_message = [](DWORD error) -> std::string {
 				if (error == 0)
@@ -452,12 +453,12 @@ namespace Crash
 				HCRYPTPROV hProv = 0;
 				HCRYPTHASH hHash = 0;
 
-				if (!CryptAcquireContext(&hProv, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+				if (!CryptAcquireContext(&hProv, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
 					const auto error = GetLastError();
 					return fmt::format("<CryptAcquireContext failed - {}>", get_error_message(error));
 				}
 
-				if (!CryptCreateHash(hProv, CALG_MD5, 0, 0, &hHash)) {
+				if (!CryptCreateHash(hProv, algorithm, 0, 0, &hHash)) {
 					const auto error = GetLastError();
 					CryptReleaseContext(hProv, 0);
 					return fmt::format("<CryptCreateHash failed - {}>", get_error_message(error));
@@ -475,8 +476,14 @@ namespace Crash
 					}
 				}
 
-				DWORD dwHashLen = 16;  // MD5 is always 16 bytes
-				BYTE hash[16];
+				if (file.bad() || (!file.eof() && file.fail())) {
+					CryptDestroyHash(hHash);
+					CryptReleaseContext(hProv, 0);
+					return "<file read failed>";
+				}
+
+				DWORD dwHashLen = 32;  // Enough for SHA-256; MD5 returns 16 bytes.
+				BYTE hash[32];
 				if (!CryptGetHashParam(hHash, HP_HASHVAL, hash, &dwHashLen, 0)) {
 					const auto error = GetLastError();
 					CryptDestroyHash(hHash);
@@ -489,7 +496,7 @@ namespace Crash
 
 				std::stringstream ss;
 				ss << std::hex << std::setfill('0');
-				for (int i = 0; i < 16; ++i) {
+				for (DWORD i = 0; i < dwHashLen; ++i) {
 					ss << std::setw(2) << static_cast<unsigned>(hash[i]);
 				}
 				return ss.str();
@@ -993,7 +1000,12 @@ namespace Crash
 			}();
 
 			for (const auto& mod : a_modules) {
-				a_log.critical(fmt::runtime(format), mod->name(), mod->address());
+				const auto entry = fmt::format(fmt::runtime(format), mod->name(), mod->address());
+				if (Settings::GetSingleton()->GetDebug().moduleFileHashes) {
+					a_log.critical("{} | SHA256: {}", entry, get_file_hash(std::filesystem::path(mod->path()), CALG_SHA_256));
+				} else {
+					a_log.critical("{}", entry);
+				}
 			}
 		}
 
@@ -1013,7 +1025,7 @@ namespace Crash
 				}();
 				for (auto i = 0; i < modCount; i++) {
 					const auto file = files[i];
-					a_log.critical(fmt::runtime(fileFormat), file->GetCompileIndex(), "", file->GetFilename());
+					a_log.critical("{}", fmt::format(fmt::runtime(fileFormat), file->GetCompileIndex(), "", file->GetFilename()));
 				}
 				for (auto i = 0; i < lightCount; i++) {
 					const auto file = smallfiles[i];
@@ -1283,7 +1295,7 @@ namespace Crash
 				wchar_t exePath[MAX_PATH];
 				if (GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
 					const std::filesystem::path exe_path(exePath);
-					const auto hash = get_file_md5(exe_path);
+					const auto hash = get_file_hash(exe_path, CALG_MD5);
 					a_log.critical("\tExecutable MD5: {}"sv, hash);
 
 					// Also get file size and timestamp
@@ -1566,17 +1578,39 @@ next_label:;
 				// Clean up old logs
 				const auto& debug = Settings::GetSingleton()->GetDebug();
 				clean_old_files(logPath.parent_path(), "crash-"sv, ".log", debug.maxCrashLogs, ".dmp");
-				clean_old_files(logPath.parent_path(), "crash-"sv, ".dmp", debug.maxMinidumps);
+
+				// Collect evidence before writing the dump so typed discoveries are retained too.
+				std::optional<Memory::Investigation> investigation;
+				Memory::Request investigationRequest{};
+				bool investigationFailed = false;
+				if (debug.enableObjectInvestigation && a_exception && a_exception->ContextRecord) {
+					try {
+						const bool shifted = !REL::Module::IsVR() && REL::Module::get().version() >= REL::Version(1, 6, 629, 0);
+						investigation.emplace(GetCurrentProcess(), shifted);
+						std::uintptr_t fault{};
+						if (a_exception->ExceptionRecord && a_exception->ExceptionRecord->NumberParameters >= 2 &&
+							(a_exception->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || a_exception->ExceptionRecord->ExceptionCode == EXCEPTION_IN_PAGE_ERROR))
+							fault = a_exception->ExceptionRecord->ExceptionInformation[1];
+						investigation->collect(*a_exception->ContextRecord, fault);
+						investigationRequest = investigation->request();
+					} catch (...) {
+						investigation.reset();
+						investigationFailed = true;
+					}
+				}
 
 				// Write minidump if requested
 				if (Settings::GetSingleton()->GetDebug().crashLogWriteMinidump) {
 					try {
 						auto dumpPath = logPath;
 						dumpPath.replace_extension(".dmp");
-						if (write_minidump(dumpPath, a_exception)) {
-							log->critical("Minidump written to: {}", dumpPath.string());
+						DWORD error{};
+						logger::info("Writing {} dump to: {}", debug.dumpMode, dumpPath.string());
+						if (write_minidump(dumpPath, a_exception, &error, investigation ? &investigationRequest : nullptr)) {
+							logger::info("Dump written to: {} ({} bytes)", dumpPath.string(), std::filesystem::file_size(dumpPath));
+							clean_old_files(logPath.parent_path(), "crash-"sv, ".dmp", debug.maxMinidumps);
 						} else {
-							log->critical("Failed to write minidump to: {}", dumpPath.string());
+							log->critical("Failed to write dump to: {} (error 0x{:08X})", dumpPath.string(), error);
 						}
 					} catch (...) {
 						log->critical("Exception while writing minidump");
@@ -1760,6 +1794,24 @@ next_label:;
 					// Fallback to original behavior if analysis fails
 					print([&]() { print_registers(*log, *a_exception->ContextRecord, cmodules); }, "print_registers");
 					print([&]() { print_stack(*log, *a_exception->ContextRecord, cmodules); }, "print_raw_stack");
+				}
+				if (debug.enableHeapAnalysis) {
+					print([&]() {
+						log->critical("WINDOWS HEAP LOOKUP:");
+						log->critical("\tOnly found busy blocks are annotated in registers/stack; unsuccessful lookups are omitted.");
+						log->critical("\tConfigured limits: heaps={} (0=all), entries per heap={} (0=unlimited).",
+							debug.maxHeapsToCheck, debug.maxHeapIterationsPerHeap);
+						log->critical("\tA missing annotation does not prove freed/invalid memory. Object lifetime and custom suballocations are not verified.");
+					}, "print_heap_lookup_note");
+				}
+				// Keep the detailed evidence below the primary crash, callstack and register sections.
+				if (investigation || investigationFailed) {
+					print([&]() {
+						if (investigation)
+							log->critical("OBJECT MEMORY INVESTIGATION:\n{}", investigation->log_report(+[](const std::string& type) { return PDB::demangle(type); }));
+						else
+							log->critical("OBJECT MEMORY INVESTIGATION: collection failed; base crash capture continued");
+					}, "print_object_memory_investigation");
 				}
 				print([&]() { print_modules(*log, cmodules); }, "print_modules");
 				print([&]() { print_xse_plugins(*log, cmodules); }, "print_xse_plugins");

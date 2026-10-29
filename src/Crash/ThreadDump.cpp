@@ -185,7 +185,6 @@ namespace Crash
 			// Clean up old thread dumps
 			const auto& debug = Settings::GetSingleton()->GetDebug();
 			clean_old_files(logPath.parent_path(), "threaddump-"sv, ".log", debug.maxCrashLogs, ".dmp");
-			clean_old_files(logPath.parent_path(), "threaddump-"sv, ".dmp", debug.maxMinidumps);
 
 			log_common_header_info(*log, "THREAD DUMP (Manual Trigger)", "TIME:"sv);
 
@@ -272,12 +271,16 @@ namespace Crash
 				try {
 					auto dumpPath = logPath;
 					dumpPath.replace_extension(".dmp");
-					if (write_minidump(dumpPath)) {
-						log->critical("Minidump written to: {}", dumpPath.string());
+					DWORD error{};
+					log->critical("Writing {} dump to: {}", debug.dumpMode, dumpPath.string());
+					log->flush();
+					if (write_minidump(dumpPath, nullptr, &error)) {
+						log->critical("Dump written to: {} ({} bytes)", dumpPath.string(), std::filesystem::file_size(dumpPath));
+						clean_old_files(logPath.parent_path(), "threaddump-"sv, ".dmp", debug.maxMinidumps);
 						log->flush();
 						minidumpWritten = true;
 					} else {
-						log->critical("Failed to write minidump to: {}", dumpPath.string());
+						log->critical("Failed to write dump to: {} (error 0x{:08X})", dumpPath.string(), error);
 						log->flush();
 					}
 				} catch (...) {
@@ -289,7 +292,7 @@ namespace Crash
 			std::string message{ "Thread dump written to: " };
 			message.append(logPath.string());
 			if (minidumpWritten) {
-				message.append("\nMinidump: ");
+				message.append("\nDump: ");
 				auto dumpPath = logPath;
 				dumpPath.replace_extension(".dmp");
 				message.append(dumpPath.string());

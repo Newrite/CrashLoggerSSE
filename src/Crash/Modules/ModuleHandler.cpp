@@ -1,4 +1,5 @@
 #include "Crash/Modules/ModuleHandler.h"
+#include "Settings.h"
 
 //#define WIN32_LEAN_AND_MEAN
 
@@ -313,7 +314,8 @@ namespace Crash::Modules
 		const auto offset = reinterpret_cast<std::uintptr_t>(a_frame.address()) - address();
 		const auto assembly = this->assembly(a_frame.address());
 		const auto pdbDetails = Crash::PDB::pdb_details(path(), offset);
-		const auto pdbParams = Crash::PDB::pdb_function_parameters(path(), offset);
+		const auto pdbParams = Settings::GetSingleton()->GetDebug().verbosePdbOutput ?
+			Crash::PDB::pdb_function_parameters(path(), offset) : ""s;
 		if (!pdbDetails.empty())
 			return fmt::format(
 				"+{:07X}\t{} | {}{}"sv,

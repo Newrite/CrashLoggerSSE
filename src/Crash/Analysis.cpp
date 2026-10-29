@@ -1,6 +1,7 @@
 #include "Crash/Analysis.h"
 
 #include "Crash/Introspection/Introspection.h"
+#include "Settings.h"
 
 #include <Windows.h>
 #include <unordered_set>
@@ -156,7 +157,7 @@ namespace Crash
 			const auto& analysis = pre_analyzed_blocks[block_idx];
 			for (std::size_t i = 0; i < analysis.size(); ++i) {
 				const auto& data = analysis[i];
-				a_log.critical(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data);
+				a_log.critical("{}", fmt::format(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data));
 				++global_idx;
 			}
 		}
@@ -218,7 +219,7 @@ namespace Crash
 				const auto& analysis = all_analysis_results[block_idx];
 				for (std::size_t i = 0; i < analysis.size(); ++i) {
 					const auto& data = analysis[i];
-					a_log.critical(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data);
+					a_log.critical("{}", fmt::format(fmt::runtime(format), global_idx * sizeof(std::size_t), stack[global_idx], data));
 					++global_idx;
 				}
 			}
@@ -280,12 +281,12 @@ namespace Crash
 		for (std::size_t i = 0; i < a_frame_data.size(); ++i) {
 			try {
 				const auto& frame = a_frame_data[i];
-				a_log.critical(
-					fmt::runtime(format),
-					i,
-					reinterpret_cast<std::uintptr_t>(frame.address),
-					(frame.module ? frame.module->name() : ""sv),
-					frame.frame_info);
+				a_log.critical("{}", fmt::format(
+										 fmt::runtime(format),
+										 i,
+										 reinterpret_cast<std::uintptr_t>(frame.address),
+										 (frame.module ? frame.module->name() : ""sv),
+										 frame.frame_info));
 			} catch (...) {
 				a_log.critical("[Frame {} processing failed]", i);
 			}
@@ -549,13 +550,13 @@ namespace Crash
 		for (std::size_t i = 0; i < frame_data.size(); ++i) {
 			try {
 				const auto& frame = frame_data[i];
-				a_log.critical(
-					fmt::runtime(format),
-					i,
-					source_tags[i],
-					reinterpret_cast<std::uintptr_t>(frame.address),
-					(frame.module ? frame.module->name() : ""sv),
-					frame.frame_info);
+				a_log.critical("{}", fmt::format(
+										 fmt::runtime(format),
+										 i,
+										 source_tags[i],
+										 reinterpret_cast<std::uintptr_t>(frame.address),
+										 (frame.module ? frame.module->name() : ""sv),
+										 frame.frame_info));
 			} catch (...) {
 				a_log.critical("[Frame {} processing failed]", i);
 			}
@@ -567,56 +568,56 @@ namespace Crash
 	bool write_minidump(
 		const std::filesystem::path& a_path,
 		::EXCEPTION_POINTERS* a_exception,
-		::HANDLE a_thread)
+		DWORD* a_error,
+		const Memory::Request* a_investigation)
 	{
+		DWORD error = ERROR_SUCCESS;
 		try {
-			// Create minidump file
-			const auto file = ::CreateFileW(
-				a_path.c_str(),
-				GENERIC_WRITE,
-				0,
-				nullptr,
-				CREATE_ALWAYS,
-				FILE_ATTRIBUTE_NORMAL,
-				nullptr);
-
-			if (file == INVALID_HANDLE_VALUE) {
-				return false;
+			// Resolve relative to this DLL, including when MO2 provides its virtual path.
+			HMODULE module{};
+			std::wstring modulePath(32768, L'\0');
+			if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+					reinterpret_cast<LPCWSTR>(&write_minidump), &module)) {
+				error = GetLastError();
+			} else {
+				const auto length = GetModuleFileNameW(module, modulePath.data(), static_cast<DWORD>(modulePath.size()));
+				if (!length || length >= modulePath.size()) {
+					error = length ? ERROR_INSUFFICIENT_BUFFER : GetLastError();
+				} else {
+					modulePath.resize(length);
+					const auto helper = std::filesystem::path(modulePath).parent_path() / L"CrashLoggerDumpWriter.exe";
+					const auto& settings = Settings::GetSingleton()->GetDebug();
+					auto command = L"\"" + helper.wstring() + L"\" " + std::to_wstring(GetCurrentProcessId()) + L" " +
+					               std::to_wstring(GetCurrentThreadId()) + L" " + std::to_wstring(reinterpret_cast<std::uintptr_t>(a_exception)) +
+					               (settings.dumpMode == "full" ? L" full " : L" mini ") +
+					               (settings.fullDumpIncludeMappedMemory ? L"1 \"" : L"0 \"") + std::filesystem::absolute(a_path).wstring() + L"\" " +
+					               std::to_wstring(reinterpret_cast<std::uintptr_t>(a_investigation));
+					STARTUPINFOW startup{};
+					startup.cb = sizeof(startup);
+					PROCESS_INFORMATION process{};
+					if (!CreateProcessW(helper.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+							nullptr, nullptr, &startup, &process)) {
+						error = GetLastError();
+					} else {
+						CloseHandle(process.hThread);
+						// Keep the faulting thread and its EXCEPTION_POINTERS alive until the helper exits.
+						if (WaitForSingleObject(process.hProcess, INFINITE) != WAIT_OBJECT_0 ||
+							!GetExitCodeProcess(process.hProcess, &error)) {
+							error = GetLastError();
+						}
+						CloseHandle(process.hProcess);
+						// Also clean up if the helper terminated abnormally before its own cleanup.
+						const auto partial = a_path.wstring() + L"." + std::to_wstring(process.dwProcessId) + L".partial";
+						DeleteFileW(partial.c_str());
+					}
+				}
 			}
-
-			// Prepare minidump info
-			::MINIDUMP_EXCEPTION_INFORMATION exceptionInfo{};
-			::MINIDUMP_EXCEPTION_INFORMATION* exceptionPtr = nullptr;
-
-			if (a_exception) {
-				exceptionInfo.ThreadId = ::GetCurrentThreadId();
-				exceptionInfo.ExceptionPointers = a_exception;
-				exceptionInfo.ClientPointers = FALSE;
-				exceptionPtr = &exceptionInfo;
-			}
-
-			// Write minidump with full memory
-			const auto dumpType = static_cast<::MINIDUMP_TYPE>(
-				MiniDumpWithFullMemory |
-				MiniDumpWithHandleData |
-				MiniDumpWithThreadInfo |
-				MiniDumpWithUnloadedModules);
-
-			const auto result = ::MiniDumpWriteDump(
-				::GetCurrentProcess(),
-				::GetCurrentProcessId(),
-				file,
-				dumpType,
-				exceptionPtr,
-				nullptr,
-				nullptr);
-
-			::CloseHandle(file);
-			return result != 0;
-
 		} catch (...) {
-			return false;
+			error = ERROR_UNHANDLED_EXCEPTION;
 		}
+		if (a_error)
+			*a_error = error;
+		return error == ERROR_SUCCESS;
 	}
 
 }  // namespace Crash

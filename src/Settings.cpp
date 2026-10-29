@@ -1,5 +1,7 @@
 #include "Settings.h"
 
+#include <cctype>
+
 Settings* Settings::GetSingleton()
 {
 	static Settings singleton;
@@ -73,7 +75,8 @@ void Settings::Debug::Load(CSimpleIniA& a_ini)
 		"; ============================================================================",
 		false);
 
-	get_value(a_ini, enableHeapAnalysis, section, "Enable Heap Analysis", ";Enable heap allocation analysis for crash pointers. Default: false\n;WARNING: Can cause 10+ second delays in crash log generation. Only enable if needed.");
+	get_value(a_ini, enableObjectInvestigation, section, "Enable Object Investigation", ";Read-only pointer/ExtraData evidence collection before crash dump creation. No allocator hooks.\n;Up to 8 MiB additional memory, 4096 pointer candidates, 1.5 second collection deadline. Default: true");
+	get_value(a_ini, enableHeapAnalysis, section, "Enable Heap Analysis", ";Enable legacy Windows heap allocation lookup. Does not establish object lifetime or cover custom suballocators. Default: false\n;WARNING: Locks heaps and can delay or hang crash log generation. Only enable if needed.");
 	get_value(a_ini, maxHeapsToCheck, section, "Max Heaps To Check", ";Maximum number of heaps to check (process has many heaps). Default: 1\n;1 = only check process heap (fastest, limited coverage)\n;2-5 = check multiple heaps (slower, better coverage)\n;0 = check all heaps (VERY SLOW, not recommended)");
 	get_value(a_ini, maxHeapIterationsPerHeap, section, "Max Heap Iterations Per Heap", ";Maximum allocations to check per heap before giving up. Default: 1000\n;Lower = faster but may miss allocations. Higher = slower but more thorough.\n;0 = unlimited (VERY SLOW, not recommended)");
 	get_value(a_ini, enableModelPathTracking, section, "Enable Model Path Tracking", ";Install the hooks that let the crash log name the model a thread was loading:\n;BSModelDB::Demand() (recent requests per thread) and BSResource::ID::ID() (the path behind\n;each resource id, so queued loads can be named). Disable to leave those functions unpatched.\n;Default: true");
@@ -136,11 +139,25 @@ void Settings::Debug::Load(CSimpleIniA& a_ini)
 		"; ============================================================================",
 		false);
 
-	get_value(a_ini, crashLogWriteMinidump, section, "Crash Log Write Minidump", ";Also create minidump file (.dmp) for crash log WinDbg analysis. Default: false\n;WARNING: Minidumps are VERY LARGE (500MB-2GB+) and only useful for advanced debugging with WinDbg.\n;Only enable if a mod author specifically requests a minidump.");
-	get_value(a_ini, threadDumpWriteMinidump, section, "Thread Dump Write Minidump", ";Also create minidump file (.dmp) for thread dump WinDbg analysis. Default: false\n;WARNING: Minidumps are VERY LARGE (500MB-2GB+) and only useful for advanced debugging with WinDbg.\n;Only enable if a mod author specifically requests a minidump.");
+	get_value(a_ini, crashLogWriteMinidump, section, "Crash Log Write Minidump", ";Also create a .dmp on crash, using Dump Mode. Default: false");
+	get_value(a_ini, threadDumpWriteMinidump, section, "Thread Dump Write Minidump", ";Also create a .dmp on the thread dump hotkey, using Dump Mode. Default: false");
+	get_value(a_ini, dumpMode, section, "Dump Mode", ";mini = contexts/stacks, module code/headers, memory map and bounded object/unwind data.\n;Mini keeps up to 2 MiB of selected private object memory and 24 MiB of module unwind/export data, without the full heap.\n;full = all accessible process memory, subject to Full Dump Include Mapped Memory.\n;Full dumps can be very large and exceed the process working set (RAM). Default: mini");
+	std::transform(dumpMode.begin(), dumpMode.end(), dumpMode.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	if (dumpMode != "mini" && dumpMode != "full") {
+		logger::warn("Invalid Dump Mode '{}'; using mini", dumpMode);
+		dumpMode = "mini";
+		a_ini.SetValue(section, "Dump Mode", dumpMode.c_str());
+	}
+	get_value(a_ini, fullDumpIncludeMappedMemory, section, "Full Dump Include Mapped Memory", ";Include read-only file mappings in full dumps. Default: false\n;false omits read-only mapped files (e.g. large asset archives), keeping private memory,\n;DLL images and writable/copy-on-write mappings. Omitted file contents require original files.\n;true includes all accessible mappings and can produce extremely large dumps.");
 	get_value(a_ini, logLevel, section, "Log Level", ";Log level of messages to buffer for printing: trace = 0, debug = 1, info = 2, warn = 3, err = 4, critical = 5, off = 6. Default: 0");
 	get_value(a_ini, flushLevel, section, "Flush Level", ";Log level to force messages to print from buffer. Default: 0");
 	get_value(a_ini, waitForDebugger, section, "Wait for Debugger for Crash", ";Enable if using VisualStudio to debug CrashLogger itself. Default: false\n;Set false otherwise because Crashlogger will not produce a crash until the debugger is detected.");
+
+	get_value(a_ini, verbosePdbOutput, section, "Verbose PDB Output", ";Show full source paths, function return types, decorated symbol names and named parameter details.\n;false uses compact source paths and function signatures for readable call stacks. Default: false");
+
+	get_value(a_ini, moduleFileHashes, section, "Module File Hashes", ";Include SHA-256 file hashes in the MODULES list. Default: true\n;Hashes identify files on disk, not relocated/patched in-memory images.\n;Disable to avoid additional disk reads when generating a crash log.");
+
+	get_value(a_ini, enableTestCrash, section, "Enable Test Crash", ";Allow the explicit -SymbolTest diagnostic script to request an intentional crash.\n;Does not trigger a crash by itself. Default: false");
 
 	std::vector<int> parsedHotkey;
 	if (!hotkeyStr.empty()) {

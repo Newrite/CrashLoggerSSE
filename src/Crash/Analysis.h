@@ -159,13 +159,13 @@ namespace Crash
 
 	// Minidump generation (shared between crash logs and thread dumps)
 
-	// Write a mini/full dump through the external helper; error is a Win32/HRESULT code.
-	// Returns true on success, false on failure
 	namespace Memory { struct Request; }
+
+	// The writer's exit status determines success. Size and retention failures are diagnostic only.
 	[[nodiscard]] bool write_minidump(
-		const std::filesystem::path& a_path,
-		::EXCEPTION_POINTERS* a_exception = nullptr,
-		DWORD* a_error = nullptr,
-		const Memory::Request* a_investigation = nullptr);
+		spdlog::logger& log,
+		const std::filesystem::path& logPath,
+		::EXCEPTION_POINTERS* exception = nullptr,
+		const Memory::Request* investigation = nullptr);
 
 }  // namespace Crash

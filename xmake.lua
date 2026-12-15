@@ -45,6 +45,14 @@ target("NativeCrashTests")
     end
 target_end()
 
+target("ReportFilesTests")
+    set_kind("binary")
+    set_default(false)
+    add_files("tools/dumpwriter/test_report_files.cpp")
+    add_includedirs("src")
+    add_cxxflags("/EHsc", "/Zc:preprocessor")
+target_end()
+
 target("MemorySelectionTests")
     set_kind("binary")
     set_default(false)

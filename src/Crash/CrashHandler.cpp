@@ -1,6 +1,7 @@
 #include "Crash/CrashHandler.h"
 
 #include "Crash/Analysis.h"
+#include "Crash/ReportFiles.h"
 #include "Crash/MemoryInvestigation.h"
 #include "Crash/CommonHeader.h"
 #include "Crash/CppException.h"
@@ -1577,7 +1578,8 @@ next_label:;
 
 				// Clean up old logs
 				const auto& debug = Settings::GetSingleton()->GetDebug();
-				clean_old_files(logPath.parent_path(), "crash-"sv, ".log", debug.maxCrashLogs, ".dmp");
+				if (const auto error = Reports::prune(logPath, debug.maxCrashLogs))
+					log->warn("Log retention failed (error {})", error.value());
 
 				// Collect evidence before writing the dump so typed discoveries are retained too.
 				std::optional<Memory::Investigation> investigation;
@@ -1599,22 +1601,8 @@ next_label:;
 					}
 				}
 
-				// Write minidump if requested
-				if (Settings::GetSingleton()->GetDebug().crashLogWriteMinidump) {
-					try {
-						auto dumpPath = logPath;
-						dumpPath.replace_extension(".dmp");
-						DWORD error{};
-						logger::info("Writing {} dump to: {}", debug.dumpMode, dumpPath.string());
-						if (write_minidump(dumpPath, a_exception, &error, investigation ? &investigationRequest : nullptr)) {
-							logger::info("Dump written to: {} ({} bytes)", dumpPath.string(), std::filesystem::file_size(dumpPath));
-							clean_old_files(logPath.parent_path(), "crash-"sv, ".dmp", debug.maxMinidumps);
-						} else {
-							log->critical("Failed to write dump to: {} (error 0x{:08X})", dumpPath.string(), error);
-						}
-					} catch (...) {
-						log->critical("Exception while writing minidump");
-					}
+				if (debug.crashLogWriteMinidump) {
+					(void)write_minidump(*log, logPath, a_exception, investigation ? &investigationRequest : nullptr);
 				}
 
 				// Collection to gather relevant objects during analysis

@@ -164,6 +164,12 @@ for crashes. An absent helper is reported as an error; there is no fallback to
 writing from the crashed game thread. Dumps use a temporary `.partial` file and
 are renamed only after a successful write. Failures log a Win32/HRESULT code.
 
+The plugin resolves the open log's physical path before launching the writer.
+This keeps a dump next to its log even when only the game redirects Documents.
+If Windows cannot resolve the handle, the log records the error and the configured
+path is used. Names include the process ID after the timestamp to separate clients
+that crash in the same second. Retention recognizes both naming formats.
+
 `Max Minidumps` is applied after successful writes, separately for `crash-` and
 `threaddump-` files. Set it to `0` to disable this dump-count cleanup; removing old
 text logs via `Max Crash Logs` still removes their associated dump files.
@@ -224,6 +230,8 @@ printed once below registers and stack, rather than repeated beside every addres
 Run the Windows integration checks with:
 
 ```powershell
+xmake build -y ReportFilesTests
+xmake run ReportFilesTests
 python tools/dumpwriter/test_dumpwriter.py --writer build/windows/x64/releasedbg/CrashLoggerDumpWriter.exe
 ```
 

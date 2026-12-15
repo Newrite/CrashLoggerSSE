@@ -1,5 +1,7 @@
 #include "Crash/CommonHeader.h"
 
+#include "Crash/ReportFiles.h"
+#include <io.h>
 #include <Settings.h>
 #include <algorithm>
 #include <ctime>
@@ -72,7 +74,7 @@ namespace Crash
 		std::string_view a_logger_name)
 	{
 		extern std::filesystem::path crashPath;
-		std::optional<std::filesystem::path> path = crashPath;
+		auto path = crashPath;
 		const auto time = std::time(nullptr);
 		std::tm localTime{};
 		if (localtime_s(&localTime, &time) != 0) {
@@ -80,80 +82,29 @@ namespace Crash
 		}
 
 		std::stringstream buf;
-		buf << a_prefix << std::put_time(&localTime, "%Y-%m-%d-%H-%M-%S") << ".log"sv;
-		*path /= buf.str();
+		buf << a_prefix << std::put_time(&localTime, "%Y-%m-%d-%H-%M-%S") << "-pid" << GetCurrentProcessId() << ".log"sv;
+		path /= buf.str();
 
-		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_st>(path->string(), true);
+		// spdlog retains its handlers, so the callback must not borrow a local variable.
+		using Result = std::expected<std::filesystem::path, DWORD>;
+		auto physical = std::make_shared<Result>(std::unexpected(ERROR_INVALID_HANDLE));
+		spdlog::file_event_handlers events;
+		events.after_open = [physical](const auto&, std::FILE* file) {
+			*physical = Reports::physical_path(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))));
+		};
+
+		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_st>(path.string(), true, events);
 		auto log = std::make_shared<spdlog::logger>(std::string(a_logger_name), std::move(sink));
 		log->set_pattern("%v"s);
 		log->set_level(spdlog::level::trace);
 		log->flush_on(spdlog::level::off);
 
-		return { log, *path };
-	}
-
-	// Clean up old files in the directory matching prefix and extension
-	void clean_old_files(const std::filesystem::path& directory, std::string_view prefix, std::string_view extension, int max_count, std::string_view associated_extension)
-	{
-		if (max_count <= 0)
-			return;
-
-		try {
-			if (!std::filesystem::exists(directory))
-				return;
-
-			struct FileEntry
-			{
-				std::filesystem::path path;
-				std::filesystem::file_time_type time;
-			};
-
-			std::vector<FileEntry> files;
-
-			// Collect all files matching the prefix and extension
-			for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-				if (entry.is_regular_file()) {
-					const auto filename = entry.path().filename().string();
-					if (filename.starts_with(prefix) && filename.ends_with(extension)) {
-						std::error_code ec;
-						const auto time = std::filesystem::last_write_time(entry.path(), ec);
-						if (!ec) {
-							files.push_back({ entry.path(), time });
-						}
-					}
-				}
-			}
-
-			if (static_cast<int>(files.size()) <= max_count) {
-				return;
-			}
-
-			// Sort by time descending (newest first)
-			std::sort(files.begin(), files.end(), [](const FileEntry& a, const FileEntry& b) {
-				return a.time > b.time;
-			});
-
-			// Identify files to delete (from index max_count onwards)
-			for (size_t i = max_count; i < files.size(); ++i) {
-				const auto& file = files[i];
-
-				std::filesystem::remove(file.path);
-				logger::info("Cleaned up old file: {}", file.path.filename().string());
-
-				// Try to delete associated file if requested
-				if (!associated_extension.empty()) {
-					auto assocPath = file.path;
-					assocPath.replace_extension(associated_extension);
-					if (std::filesystem::exists(assocPath)) {
-						std::filesystem::remove(assocPath);
-						logger::info("Cleaned up associated file: {}", assocPath.filename().string());
-					}
-				}
-			}
-
-		} catch (const std::exception& e) {
-			logger::error("Failed to clean old files: {}", e.what());
+		if (*physical) {
+			path = std::move(**physical);
+		} else {
+			log->warn("Cannot resolve physical log path (error 0x{:08X}), using configured path", physical->error());
 		}
+		return { log, std::move(path) };
 	}
 
 	// Copy text to Windows clipboard

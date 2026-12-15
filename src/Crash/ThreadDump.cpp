@@ -2,6 +2,7 @@
 #include "Crash/CommonHeader.h"
 
 #include "Crash/Analysis.h"
+#include "Crash/ReportFiles.h"
 #include "Crash/Introspection/Introspection.h"
 #include "Crash/Modules/ModuleHandler.h"
 #include "Crash/PDB/PdbHandler.h"
@@ -184,7 +185,8 @@ namespace Crash
 
 			// Clean up old thread dumps
 			const auto& debug = Settings::GetSingleton()->GetDebug();
-			clean_old_files(logPath.parent_path(), "threaddump-"sv, ".log", debug.maxCrashLogs, ".dmp");
+			if (const auto error = Reports::prune(logPath, debug.maxCrashLogs))
+				log->warn("Log retention failed (error {})", error.value());
 
 			log_common_header_info(*log, "THREAD DUMP (Manual Trigger)", "TIME:"sv);
 
@@ -265,29 +267,8 @@ namespace Crash
 
 			log->flush();
 
-			// Write minidump if requested
-			bool minidumpWritten = false;
-			if (Settings::GetSingleton()->GetDebug().threadDumpWriteMinidump) {
-				try {
-					auto dumpPath = logPath;
-					dumpPath.replace_extension(".dmp");
-					DWORD error{};
-					log->critical("Writing {} dump to: {}", debug.dumpMode, dumpPath.string());
-					log->flush();
-					if (write_minidump(dumpPath, nullptr, &error)) {
-						log->critical("Dump written to: {} ({} bytes)", dumpPath.string(), std::filesystem::file_size(dumpPath));
-						clean_old_files(logPath.parent_path(), "threaddump-"sv, ".dmp", debug.maxMinidumps);
-						log->flush();
-						minidumpWritten = true;
-					} else {
-						log->critical("Failed to write dump to: {} (error 0x{:08X})", dumpPath.string(), error);
-						log->flush();
-					}
-				} catch (...) {
-					log->critical("Exception while writing minidump");
-					log->flush();
-				}
-			}
+			const bool minidumpWritten = debug.threadDumpWriteMinidump && write_minidump(*log, logPath);
+			log->flush();
 
 			std::string message{ "Thread dump written to: " };
 			message.append(logPath.string());

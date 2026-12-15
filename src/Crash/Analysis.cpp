@@ -2,6 +2,7 @@
 
 #include "Crash/Introspection/Introspection.h"
 #include "Settings.h"
+#include "Crash/ReportFiles.h"
 
 #include <Windows.h>
 #include <unordered_set>
@@ -565,10 +566,9 @@ namespace Crash
 
 	// Minidump generation (shared between crash logs and thread dumps)
 
-	bool write_minidump(
+	static DWORD run_dump_writer(
 		const std::filesystem::path& a_path,
 		::EXCEPTION_POINTERS* a_exception,
-		DWORD* a_error,
 		const Memory::Request* a_investigation)
 	{
 		DWORD error = ERROR_SUCCESS;
@@ -615,9 +615,36 @@ namespace Crash
 		} catch (...) {
 			error = ERROR_UNHANDLED_EXCEPTION;
 		}
-		if (a_error)
-			*a_error = error;
-		return error == ERROR_SUCCESS;
+		return error;
+	}
+
+	bool write_minidump(
+		spdlog::logger& log,
+		const std::filesystem::path& logPath,
+		::EXCEPTION_POINTERS* exception,
+		const Memory::Request* investigation)
+	{
+		auto dump = logPath;
+		dump.replace_extension(L".dmp");
+		const auto displayPath = util::utf16_to_utf8(dump.native()).value_or("<path unavailable>");
+		logger::info("Writing dump to {}", displayPath);
+		const auto error = run_dump_writer(dump, exception, investigation);
+		if (error != ERROR_SUCCESS) {
+			log.critical("Failed to write dump to {} (error 0x{:08X})", displayPath, error);
+			return false;
+		}
+
+		const auto limit = Settings::GetSingleton()->GetDebug().maxMinidumps;
+		if (const auto cleanup = Reports::prune(dump, limit))
+			log.warn("Dump written, but retention failed (error {})", cleanup.value());
+
+		std::error_code sizeError;
+		const auto bytes = std::filesystem::file_size(dump, sizeError);
+		if (sizeError)
+			log.warn("Dump written, but size unavailable (error {})", sizeError.value());
+		else
+			logger::info("Dump written to {} ({} bytes)", displayPath, bytes);
+		return true;
 	}
 
 }  // namespace Crash

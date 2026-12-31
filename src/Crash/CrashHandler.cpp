@@ -3,9 +3,13 @@
 #include "Crash/Analysis.h"
 #include "Crash/ReportFiles.h"
 #include "Crash/MemoryInvestigation.h"
+#include "Crash/Breadcrumb.h"
 #include "Crash/CommonHeader.h"
 #include "Crash/CppException.h"
+#include "Crash/FileHash.h"
+#include "Crash/FreezeWatchdog.h"
 #include "Crash/GameState.h"
+#include "Crash/HandlerGuard.h"
 #include "Crash/Introspection/Introspection.h"
 #include "Crash/Introspection/RelevantObjectsSimplifier.h"
 #include "Crash/MissingMasters.h"
@@ -14,6 +18,7 @@
 #include "Crash/Modules/ModuleHandler.h"
 #include "Crash/PDB/PdbHandler.h"
 #include "Crash/ProblematicModules.h"
+#include "Crash/PrologueTrampoline.h"
 #include "Crash/ThreadDump.h"
 #include "dxgi1_4.h"
 #include <Settings.h>
@@ -23,17 +28,27 @@
 #include <iomanip>
 #include <magic_enum/magic_enum.hpp>
 #include <openvr.h>
+#include <ranges>
 #include <shellapi.h>
 #include <sstream>
 #include <thread>
 #include <vmaware.hpp>
-#include <wincrypt.h>
 #undef debug  // avoid conflict with vmaware.hpp debug
+
+#if defined(__clang__) && defined(_MSC_VER) && defined(_M_X64)
+// clang-cl declares __sidt but leaves it unresolved instead of emitting the SIDT instruction.
+extern "C" void __sidt(void* a_idtr)
+{
+	__asm__ __volatile__("sidt %0" : "=m"(*reinterpret_cast<unsigned char (*)[10]>(a_idtr)));
+}
+#endif
+
 using namespace vr;
 
 namespace Crash
 {
 	std::filesystem::path crashPath;
+	DWORD mainThreadId{ 0 };
 
 	class SEHException : public std::exception
 	{
@@ -110,36 +125,28 @@ namespace Crash
 
 	Callstack::Callstack(const ::EXCEPTION_RECORD& a_except, const ::CONTEXT* a_context)
 	{
-		// Self-heal for a null / near-null EXECUTE access violation (a call through a null or
-		// garbage function pointer). RtlCaptureStackBackTrace, called from inside this handler,
-		// would return only the handler + OS exception-dispatch frames, because the faulting
-		// frame's RIP (=0) has no unwind metadata for the walk to cross. The faulting CALL did
-		// push its return address at [RSP], whose code has valid unwind data, so reseed a reliable
-		// unwind from there: the resulting frames ARE the real culprit chain. We replace the
-		// captured frames entirely so every consumer (hybrid stack, throw location, thread role)
-		// sees the corrected stack instead of the handler.
-		const auto exceptionIp = reinterpret_cast<std::uintptr_t>(a_except.ExceptionAddress);
-		const bool isNullCall =
+		// The faulting RIP of a bad call cannot be unwound, so its frames must be replaced before anything reads _frames.
+		const bool isInvalidCall =
 			a_except.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
 			a_except.NumberParameters >= 1 &&
-			a_except.ExceptionInformation[0] == 8 &&  // execute
-			exceptionIp < 0x10000;
+			a_except.ExceptionInformation[0] == 8;  // execute
 
-		if (isNullCall && a_context) {
-			const auto recovered = recover_null_call_stack(*a_context);
-			if (!recovered.empty()) {
-				_capturedFrames.clear();
-				_capturedFrames.reserve(recovered.size());
-				for (const auto addr : recovered) {
-					_capturedFrames.emplace_back(addr);
-				}
-				_frames = std::span(_capturedFrames);
-				return;
+		if (isInvalidCall && a_context) {
+			// Left empty when nothing is recovered: a capture here would hold only handler frames.
+			for (const auto addr : recover_invalid_call_stack(*a_context)) {
+				_capturedFrames.emplace_back(addr);
 			}
+			_frames = std::span(_capturedFrames);
+			return;
 		}
 
 		auto [capturedFrames, success] = safe_capture_stacktrace();
 		_capturedFrames = std::move(capturedFrames);
+		if (_capturedFrames.empty() && a_context) {
+			for (const auto addr : unwind_from_context(*a_context)) {
+				_capturedFrames.emplace_back(addr);
+			}
+		}
 
 		try {
 			// Handle empty stacktrace (indicates capture failure due to stack corruption)
@@ -376,7 +383,7 @@ namespace Crash
 				}
 
 				// Skip cross-references ("See RSP+XX") - we only want the first full occurrence
-				if (full_analysis.find(" See ") != std::string::npos) {
+				if (std::string_view(full_analysis).substr(0, full_analysis.find('\n')).find(" See ") != std::string_view::npos) {
 					return;
 				}
 
@@ -416,97 +423,6 @@ namespace Crash
 			SectionBuffer(std::string section_name) :
 				name(std::move(section_name)) {}
 		};
-
-		[[nodiscard]] std::string get_file_hash(const std::filesystem::path& filepath, ALG_ID algorithm)
-		{
-			const auto get_error_message = [](DWORD error) -> std::string {
-				if (error == 0)
-					return "No error";
-
-				LPSTR messageBuffer = nullptr;
-				const auto size = FormatMessageA(
-					FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-					nullptr, error, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-					reinterpret_cast<LPSTR>(&messageBuffer), 0, nullptr);
-
-				if (size == 0) {
-					return fmt::format("Error {:#x}", error);
-				}
-
-				std::string message(messageBuffer, size);
-				LocalFree(messageBuffer);
-
-				// Remove trailing newlines
-				while (!message.empty() && (message.back() == '\n' || message.back() == '\r')) {
-					message.pop_back();
-				}
-
-				return fmt::format("Error {:#x}: {}", error, message);
-			};
-
-			try {
-				std::ifstream file(filepath, std::ios::binary);
-				if (!file) {
-					const auto error = GetLastError();
-					return fmt::format("<file not accessible - {}>", get_error_message(error));
-				}
-
-				HCRYPTPROV hProv = 0;
-				HCRYPTHASH hHash = 0;
-
-				if (!CryptAcquireContext(&hProv, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT)) {
-					const auto error = GetLastError();
-					return fmt::format("<CryptAcquireContext failed - {}>", get_error_message(error));
-				}
-
-				if (!CryptCreateHash(hProv, algorithm, 0, 0, &hHash)) {
-					const auto error = GetLastError();
-					CryptReleaseContext(hProv, 0);
-					return fmt::format("<CryptCreateHash failed - {}>", get_error_message(error));
-				}
-
-				constexpr size_t BUFSIZE = 8192;
-				char buffer[BUFSIZE];
-				while (file.read(buffer, BUFSIZE) || file.gcount() > 0) {
-					if (!CryptHashData(hHash, reinterpret_cast<BYTE*>(buffer),
-							static_cast<DWORD>(file.gcount()), 0)) {
-						const auto error = GetLastError();
-						CryptDestroyHash(hHash);
-						CryptReleaseContext(hProv, 0);
-						return fmt::format("<CryptHashData failed - {}>", get_error_message(error));
-					}
-				}
-
-				if (file.bad() || (!file.eof() && file.fail())) {
-					CryptDestroyHash(hHash);
-					CryptReleaseContext(hProv, 0);
-					return "<file read failed>";
-				}
-
-				DWORD dwHashLen = 64;  // Enough for SHA-512; MD5 returns 16 bytes.
-				BYTE hash[64];
-				if (!CryptGetHashParam(hHash, HP_HASHVAL, hash, &dwHashLen, 0)) {
-					const auto error = GetLastError();
-					CryptDestroyHash(hHash);
-					CryptReleaseContext(hProv, 0);
-					return fmt::format("<CryptGetHashParam failed - {}>", get_error_message(error));
-				}
-
-				CryptDestroyHash(hHash);
-				CryptReleaseContext(hProv, 0);
-
-				std::stringstream ss;
-				ss << std::hex << std::setfill('0');
-				for (DWORD i = 0; i < dwHashLen; ++i) {
-					ss << std::setw(2) << static_cast<unsigned>(hash[i]);
-				}
-				return ss.str();
-			} catch (const std::exception& e) {
-				return fmt::format("<exception: {}>", e.what());
-			} catch (...) {
-				return "<unknown exception>";
-			}
-		}
 
 		std::optional<std::size_t> get_register_value(const ::CONTEXT& a_context, ZydisRegister reg)
 		{
@@ -549,32 +465,57 @@ namespace Crash
 			}
 		}
 
-		// Handle a null / near-null EXECUTE access violation: a call/jmp through a null (or garbage)
+		// Handle an EXECUTE access violation: a call/jmp through a null (or garbage)
 		// function pointer. There is nothing to disassemble at the fault IP, and the reliable stack
 		// unwinder cannot cross a frame whose RIP has no unwind metadata, so the probable callstack
 		// dead-ends in the OS exception dispatcher and the CrashLogger/ntdll frames at the top are the
 		// handler, not the cause. The faulting CALL did push its return address at [RSP], though, so
 		// we reseed a reliable unwind from there to name the true caller chain.
 		//
-		// Returns true if the violation was a null call. The corrected call stack itself is produced
+		// Returns true if the violation was such a call. The corrected call stack itself is produced
 		// by Callstack (reseeded from [RSP]); here we only annotate WHY the stack was healed, so the
 		// reader knows the OS-dispatch / CrashLogger handler frames were deliberately omitted.
-		bool print_null_call_analysis(
+		bool print_invalid_call_analysis(
 			spdlog::logger& a_log,
-			const ::EXCEPTION_RECORD& a_exception)
+			const ::EXCEPTION_RECORD& a_exception,
+			const ::CONTEXT& a_context)
 		{
 			const auto ipValue = reinterpret_cast<std::uintptr_t>(a_exception.ExceptionAddress);
 			const bool isExecute = a_exception.ExceptionInformation[0] == 8;
-			if (!isExecute || ipValue >= 0x10000) {
+			if (!isExecute) {
 				return false;
 			}
 
 			a_log.critical("ACCESS VIOLATION ANALYSIS:"sv);
-			a_log.critical("\tRIP = 0x{:X} -- null function-pointer call (executed an unmapped address)."sv, ipValue);
+			if (ipValue < 0x10000) {
+				a_log.critical("\tRIP = 0x{:X} -- null function-pointer call (executed an unmapped address)."sv, ipValue);
+			} else {
+				a_log.critical("\tRIP = 0x{:X} -- call through a bad function pointer (executed an address that is not code)."sv, ipValue);
+				a_log.critical("\tThe object the pointer came from was probably freed or overwritten."sv);
+			}
+			if (recover_invalid_call_stack(a_context).empty()) {
+				a_log.critical("\tNo return address was found at [RSP], so the call stack below comes only from a"sv);
+				a_log.critical("\tstack scan and may include leftovers of earlier calls."sv);
+				return true;
+			}
 			a_log.critical("\tThe faulting frame has no unwind data, so the primary call stack below has"sv);
 			a_log.critical("\tbeen reseeded from the return address at [RSP]; the OS exception-dispatch"sv);
 			a_log.critical("\tand CrashLogger handler frames are omitted as they are not the cause."sv);
 			return true;
+		}
+
+		// Windows reports both a non-canonical address and a rejected operand as an access to all ones.
+		std::string_view explain_unreported_address(std::uint64_t a_address, ZydisInstructionCategory a_category)
+		{
+			constexpr int NON_ADDRESS_BITS = 16;
+			const bool canonical = static_cast<std::uint64_t>(static_cast<std::int64_t>(a_address << NON_ADDRESS_BITS) >> NON_ADDRESS_BITS) == a_address;
+			if (!canonical) {
+				return "impossible address: the pointer was overwritten or never set"sv;
+			}
+			if (a_category == ZYDIS_CATEGORY_CALL || a_category == ZYDIS_CATEGORY_UNCOND_BR) {
+				return "readable, but the function pointer stored there is an impossible address"sv;
+			}
+			return "possible address: the data there may be misaligned for this instruction"sv;
 		}
 
 		void print_access_violation_analysis(
@@ -584,10 +525,10 @@ namespace Crash
 		{
 			const auto ip = a_exception.ExceptionAddress;
 
-			// Null / near-null EXECUTE access violations (a call/jmp through a null function pointer)
+			// EXECUTE access violations (a call/jmp through a bad function pointer)
 			// have nothing to disassemble at the fault IP, so they are annotated separately (the
 			// corrected call stack itself is reseeded inside Callstack).
-			if (print_null_call_analysis(a_log, a_exception)) {
+			if (print_invalid_call_analysis(a_log, a_exception, a_context)) {
 				return;
 			}
 
@@ -636,18 +577,14 @@ namespace Crash
 
 				const auto baseName = ZydisRegisterGetString(operand.mem.base);
 				const auto indexName = ZydisRegisterGetString(operand.mem.index);
-				a_log.critical("\tMemory Operand: [base={}, index={}, scale={}, disp={:+#x}]"sv,
-					baseName ? baseName : "<none>"sv,
-					indexName ? indexName : "<none>"sv,
-					scale,
-					displacement);
-
 				if (baseValue) {
-					const bool suspicious = (*baseValue == 0) || (*baseValue == std::numeric_limits<std::size_t>::max()) || (*baseValue < 0x10000);
+					const bool suspicious = (*baseValue == std::numeric_limits<std::size_t>::max()) || (*baseValue < 0x10000);
 					a_log.critical("\tBase Register: {} = 0x{:016X}{}"sv,
 						baseName ? baseName : "<none>"sv,
 						*baseValue,
-						suspicious ? " (likely invalid)"sv : ""sv);
+						*baseValue == 0 ? " (null pointer)"sv :
+						suspicious      ? " (likely invalid)"sv :
+										  ""sv);
 				}
 				if (indexValue) {
 					a_log.critical("\tIndex Register: {} = 0x{:016X}"sv,
@@ -655,11 +592,11 @@ namespace Crash
 						*indexValue);
 				}
 
-				if (effectiveAddress) {
-					a_log.critical("\tComputed Address: 0x{:016X}"sv, *effectiveAddress);
-					if (a_exception.ExceptionInformation[1] != 0 && *effectiveAddress != a_exception.ExceptionInformation[1]) {
-						a_log.critical("\tFault Address:   0x{:016X} (mismatch)"sv, a_exception.ExceptionInformation[1]);
-					}
+				const auto faultAddress = a_exception.ExceptionInformation[1];
+				if (effectiveAddress && *effectiveAddress != faultAddress) {
+					a_log.critical("\tComputed Address: 0x{:016X} ({})"sv, *effectiveAddress,
+						faultAddress == std::numeric_limits<std::size_t>::max() ? explain_unreported_address(*effectiveAddress, instruction.info.meta.category) :
+																				  "differs from the reported address"sv);
 				}
 				break;
 			}
@@ -684,7 +621,7 @@ namespace Crash
 					const auto assembly = mod->assembly((const void*)eaddr);
 					if (!pdbDetails.empty())
 						return fmt::format(
-							" {}+{:07X}\t{} | {})"sv,
+							" {}+{:07X}\t{} | {}"sv,
 							mod->name(),
 							eaddr - mod->address(),
 							assembly,
@@ -719,6 +656,10 @@ namespace Crash
 					EXCEPTION_CASE(EXCEPTION_STACK_OVERFLOW);
 				case CPP_EXCEPTION_CODE:
 					return " \"C++ Exception\""sv;
+				case STATUS_INVALID_CRUNTIME_PARAMETER:
+					return " \"STATUS_INVALID_CRUNTIME_PARAMETER\" (a C runtime function rejected its arguments)"sv;
+				case STATUS_FATAL_APP_EXIT:
+					return " \"STATUS_FATAL_APP_EXIT\" (abort() was called)"sv;
 				default:
 					return ""sv;
 				}
@@ -731,13 +672,6 @@ namespace Crash
 				(a_exception.ExceptionFlags & EXCEPTION_NONCONTINUABLE) ? " (Non-continuable)" :
 				(a_exception.ExceptionFlags == 0)                       ? " (Continuable)" :
 																		  "");
-
-			// Log number of parameters
-			a_log.critical("Number of Parameters: {}"sv, a_exception.NumberParameters);
-
-			// Add thread context info
-			const auto tid = GetCurrentThreadId();
-			a_log.critical("Exception Thread ID: {}"sv, tid);
 
 			// Log additional exception information for specific exception types
 			if (a_exception.ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
@@ -769,7 +703,7 @@ namespace Crash
 						// Use existing introspection system to analyze the exception object
 						try {
 							const std::size_t addresses[] = { cppExInfo->objectAddress };
-							const auto analysis = Introspection::analyze_data(addresses, a_modules);
+							const auto analysis = Introspection::analyze_data(addresses, a_modules, [](std::size_t) { return "C++ EXCEPTION"s; });
 
 							if (!analysis.empty() && !analysis[0].empty()) {
 								// The introspection system provides full type information with details
@@ -825,7 +759,7 @@ namespace Crash
 					try {
 						const auto param = a_exception.ExceptionInformation[i];
 						const std::size_t params[] = { param };
-						const auto analysis = Introspection::analyze_data(params, a_modules);
+						const auto analysis = Introspection::analyze_data(params, a_modules, [&](std::size_t) { return fmt::format("Parameter[{}]"sv, i); });
 
 						if (!analysis.empty() && !analysis[0].empty()) {
 							a_log.critical("\tParameter[{}]: 0x{:012X} {}"sv, i, param, analysis[0]);
@@ -957,6 +891,15 @@ namespace Crash
 				[=](const PluginInfo& a_lhs, const PluginInfo& a_rhs) { return ci(a_lhs.name, a_rhs.name); });
 
 			for (const auto& p : plugins) {
+				// A hash can stall on the disk until the watchdog ends the process, which drops unflushed lines.
+				a_log.flush();
+				const auto md5 = [&]() -> std::string {
+					try {
+						return Crash::FileHash::Md5(std::filesystem::path{ Crash::PDB::sPluginPath } / p.name);
+					} catch (...) {
+						return "<hash failed>";
+					}
+				}();
 				if (p.version) {
 					const auto ver = [&]() {
 						if (p.version) {
@@ -976,11 +919,11 @@ namespace Crash
 						}
 						return ""s;
 					}();
-					a_log.critical("\t{}{}"sv, p.name, ver);
+					a_log.critical("\t{}{} md5:{}"sv, p.name, ver, md5);
 				} else if (p.version_str) {
-					a_log.critical("\t{} v{}"sv, p.name, *p.version_str);
+					a_log.critical("\t{} v{} md5:{}"sv, p.name, *p.version_str, md5);
 				} else {
-					a_log.critical("\t{}"sv, p.name);
+					a_log.critical("\t{} md5:{}"sv, p.name, md5);
 				}
 			}
 		}
@@ -1003,7 +946,8 @@ namespace Crash
 			for (const auto& mod : a_modules) {
 				const auto entry = fmt::format(fmt::runtime(format), mod->name(), mod->address());
 				if (Settings::GetSingleton()->GetDebug().moduleFileHashes) {
-					a_log.critical("{} | SHA512: {}", entry, get_file_hash(std::filesystem::path(mod->path()), CALG_SHA_512));
+					a_log.flush();
+					a_log.critical("{} | SHA512: {}", entry, FileHash::Sha512(std::filesystem::path(mod->path())));
 				} else {
 					a_log.critical("{}", entry);
 				}
@@ -1088,46 +1032,43 @@ namespace Crash
 			}
 		}
 
-		void print_recent_model_demands_section(spdlog::logger& a_log, std::int64_t a_faultTicks)
+		void print_model_loading_section(spdlog::logger& a_log, std::int64_t a_faultTicks, const ::CONTEXT& a_context)
 		{
+			// Diagnostic-only: each source is read on its own so a failure in one never hides the other or the rest of the log.
+			Crash::ModelDemandTracker::Report report;
 			try {
-				const auto report = Crash::ModelDemandTracker::get_report(a_faultTicks);
-				if (report.requests.empty())
-					return;
+				report = Crash::ModelDemandTracker::get_report(a_faultTicks);
+			} catch (...) {}
 
-				a_log.critical(""sv);
+			std::vector<ModelPathLookup::Hit> hits;
+			try {
+				constexpr std::size_t MAX_HITS = 8;
+				if (const auto stack = get_stack_info(a_context))
+					hits = ModelPathLookup::FindPathsOnStack(*stack, MAX_HITS);
+			} catch (...) {}
+
+			if (hits.empty() && report.requests.empty())
+				return;
+
+			a_log.critical(""sv);
+			a_log.critical("MODEL LOADING (this thread):"sv);
+
+			if (!hits.empty()) {
+				a_log.critical("\tloading now (resource ids on the stack, innermost first):"sv);
+				for (const auto& hit : hits) {
+					a_log.critical("\t\t[RSP+0x{:X}] {}"sv, hit.stackOffset, hit.path);
+				}
+			}
+
+			if (!report.requests.empty()) {
 				if (report.inFlight) {
-					a_log.critical("CRASHED WHILE LOADING A MODEL (this thread, newest first):"sv);
+					a_log.critical("\tcrashed inside Demand (newest first):"sv);
 				} else {
-					a_log.critical("RECENT MODEL REQUESTS (this thread, newest first):"sv);
+					a_log.critical("\trecent Demand requests (newest first):"sv);
 				}
 				for (const auto& request : report.requests) {
-					a_log.critical("\t{:>9.3f} ms ago  {}{}"sv, request.ageMs, request.path, request.active ? "  (in progress)"sv : ""sv);
+					a_log.critical("\t\t{:>9.3f} ms ago  {}{}"sv, request.ageMs, request.path, request.active ? "  (in progress)"sv : ""sv);
 				}
-			} catch (...) {
-				// Diagnostic-only section; never let a failure here affect the rest of the log.
-			}
-		}
-
-		void print_model_paths_section(spdlog::logger& a_log, const ::CONTEXT& a_context)
-		{
-			try {
-				const auto stack = get_stack_info(a_context);
-				if (!stack)
-					return;
-
-				constexpr std::size_t MAX_HITS = 8;
-				const auto hits = ModelPathLookup::FindPathsOnStack(*stack, MAX_HITS);
-				if (hits.empty())
-					return;
-
-				a_log.critical(""sv);
-				a_log.critical("MODEL PATHS FOR RESOURCE IDS ON THIS THREAD'S STACK (innermost first):"sv);
-				for (const auto& hit : hits) {
-					a_log.critical("\t[RSP+0x{:X}] {}"sv, hit.stackOffset, hit.path);
-				}
-			} catch (...) {
-				// Diagnostic-only section; never let a failure here affect the rest of the log.
 			}
 		}
 
@@ -1167,10 +1108,13 @@ namespace Crash
 				}
 			};
 
-			const auto gpus = iware::gpu::device_properties();
-			for (std::size_t i = 0; i < gpus.size(); ++i) {
-				const auto& gpu = gpus[i];
-				a_log.critical("\tGPU #{}: {} {}"sv, i + 1, vendor(gpu.vendor), gpu.name);
+			std::vector<std::string> gpus;  // Windows can list one GPU several times
+			for (const auto& gpu : iware::gpu::device_properties()) {
+				auto name = fmt::format("{} {}"sv, vendor(gpu.vendor), gpu.name);
+				if (std::find(gpus.begin(), gpus.end(), name) == gpus.end()) {
+					a_log.critical("\tGPU #{}: {}"sv, gpus.size() + 1, name);
+					gpus.push_back(std::move(name));
+				}
 			}
 
 			const auto gibibyte = [](std::uint64_t a_bytes) {
@@ -1181,8 +1125,11 @@ namespace Crash
 			const auto mem = iware::system::memory();
 			a_log.critical("\tPHYSICAL MEMORY: {:.02f} GB/{:.02f} GB"sv,
 				gibibyte(mem.physical_total - mem.physical_available), gibibyte(mem.physical_total));
-			a_log.critical("\tVIRTUAL MEMORY: {:.02f} GB/{:.02f} GB"sv,
-				gibibyte(mem.virtual_total - mem.virtual_available), gibibyte(mem.virtual_total));
+			MEMORYSTATUSEX commit{ .dwLength = sizeof(commit) };
+			if (::GlobalMemoryStatusEx(&commit)) {
+				a_log.critical("\tCOMMITTED MEMORY: {:.02f} GB/{:.02f} GB (RAM + page file)"sv,
+					gibibyte(commit.ullTotalPageFile - commit.ullAvailPageFile), gibibyte(commit.ullTotalPageFile));
+			}
 
 			// Process memory usage
 			try {
@@ -1192,7 +1139,7 @@ namespace Crash
 						static_cast<double>(pmc.WorkingSetSize) / (1024 * 1024),
 						static_cast<double>(pmc.PrivateUsage) / (1024 * 1024),
 						static_cast<double>(pmc.PeakWorkingSetSize) / (1024 * 1024));
-					a_log.critical("\tPAGE FAULTS: {} (Peak: {})"sv, pmc.PageFaultCount, pmc.PeakWorkingSetSize);
+					a_log.critical("\tPAGE FAULTS: {}"sv, pmc.PageFaultCount);
 				}
 			} catch (...) {
 				a_log.critical("\tPROCESS MEMORY: Unable to determine"sv);
@@ -1232,9 +1179,10 @@ namespace Crash
 				a_log.critical("\tGPU MEMORY: Unknown exception occurred"sv);
 			}
 
-			// Detect VM
-			if (VM::detect(VM::DISABLE(VM::GAMARUE))) {
-				a_log.critical("\tDetected Virtual Machine: {} ({}%)"sv, VM::brand(VM::MULTIPLE), VM::percentage());
+			// VM::TIMER waits for a new thread, so it ends or hangs the report when the crash keeps threads from starting.
+			const auto skipped = [] { return VM::DISABLE(VM::GAMARUE, VM::TIMER); };
+			if (VM::detect(skipped())) {
+				a_log.critical("\tDetected Virtual Machine: {} ({}%)"sv, VM::brand(VM::MULTIPLE, skipped()), VM::percentage(skipped()));
 			}
 		}
 
@@ -1296,7 +1244,7 @@ namespace Crash
 				wchar_t exePath[MAX_PATH];
 				if (GetModuleFileNameW(nullptr, exePath, MAX_PATH)) {
 					const std::filesystem::path exe_path(exePath);
-					const auto hash = get_file_hash(exe_path, CALG_MD5);
+					const auto hash = Crash::FileHash::Md5(exe_path);
 					a_log.critical("\tExecutable MD5: {}"sv, hash);
 
 					// Also get file size and timestamp
@@ -1362,10 +1310,6 @@ namespace Crash
 			}
 
 			const auto frames = a_callstack->get_frame_info_strings(a_modules, 50);
-			if (frames.empty()) {
-				a_log.critical("\tNo frames available"sv);
-				return;
-			}
 
 			std::vector<std::string> indicators;
 			auto add_indicator = [&](std::string_view label) {
@@ -1373,6 +1317,9 @@ namespace Crash
 					indicators.emplace_back(label);
 				}
 			};
+			if (::GetCurrentThreadId() == mainThreadId) {
+				add_indicator("Main thread"sv);
+			}
 
 			const auto settings = Settings::GetSingleton();
 			if (settings) {
@@ -1393,7 +1340,7 @@ next_label:;
 			a_log.critical("\tThread Priority: {}"sv, priority);
 
 			if (indicators.empty()) {
-				a_log.critical("\tLikely Role: Unknown (main or worker thread)"sv);
+				a_log.critical("\tLikely Role: Unknown (worker thread)"sv);
 				return;
 			}
 
@@ -1405,6 +1352,38 @@ next_label:;
 				joined += indicators[i];
 			}
 			a_log.critical("\tLikely Role: {}"sv, joined);
+		}
+
+		std::vector<const void*> get_crash_frames(const Callstack& a_callstack, const ::CONTEXT& a_context, std::span<const module_pointer> a_modules)
+		{
+			auto frames = a_callstack.get_frame_addresses();
+			if (frames.empty()) {
+				if (const auto stack = get_stack_info(a_context)) {
+					frames = scan_stack_for_frames(*stack, a_modules);
+				}
+			}
+			return frames;
+		}
+
+		void print_main_thread(spdlog::logger& a_log, std::span<const void* const> a_crashFrames, std::span<const module_pointer> a_modules)
+		{
+			if (mainThreadId == 0 || mainThreadId == ::GetCurrentThreadId()) {
+				return;
+			}
+			const auto exe = reinterpret_cast<std::uintptr_t>(::GetModuleHandleW(nullptr));
+			for (const auto address : a_crashFrames) {
+				const auto mod = Introspection::get_module_for_pointer(address, a_modules);
+				if (mod && (mod->address() == exe || contains_case_insensitive(mod->path(), "SKSE/Plugins"sv))) {
+					return;
+				}
+			}
+			const auto data = CollectThreadData(mainThreadId, 0, a_modules, {}, {});
+			if (!data) {
+				return;
+			}
+			a_log.critical(""sv);
+			a_log.critical("MAIN THREAD (the crashed thread ran no game or plugin code; this one may show what the game was doing):"sv);
+			print_thread_stack(a_log, *data, a_modules);
 		}
 
 		void print_vrinfo(spdlog::logger& a_log)
@@ -1450,6 +1429,9 @@ next_label:;
 							char propValue[k_unMaxPropertyStringSize] = {};
 							ETrackedPropertyError error = TrackedProp_Success;
 							HMD->GetStringTrackedDeviceProperty(hmdIndex, prop, propValue, std::size(propValue), &error);
+							if (error == TrackedProp_UnknownProperty) {
+								return;
+							}
 
 							if (error == TrackedProp_Success && propValue[0] != '\0') {
 								a_log.critical("\t{}: {}"sv, name, propValue);
@@ -1467,13 +1449,13 @@ next_label:;
 					};
 
 					// Helper lambda for safe float property retrieval
-					const auto get_float_prop = [&](ETrackedDeviceProperty prop, const std::string& name) {
+					const auto get_float_prop = [&](ETrackedDeviceProperty prop, const std::string& name, float scale = 1.0f) {
 						try {
 							ETrackedPropertyError error = TrackedProp_Success;
 							float value = HMD->GetFloatTrackedDeviceProperty(hmdIndex, prop, &error);
 
 							if (error == TrackedProp_Success) {
-								a_log.critical("\t{}: {:.2f}"sv, name, value);
+								a_log.critical("\t{}: {:.2f}"sv, name, value * scale);
 							} else {
 								const auto error_name = magic_enum::enum_name(error);
 								if (!error_name.empty()) {
@@ -1518,7 +1500,7 @@ next_label:;
 
 					// Performance-critical display properties
 					get_float_prop(Prop_DisplayFrequency_Float, "Display Frequency (Hz)");
-					get_float_prop(Prop_UserIpdMeters_Float, "IPD (meters)");
+					get_float_prop(Prop_UserIpdMeters_Float, "IPD (mm)", 1000.0f);
 
 					// Get render target resolution (critical for performance analysis)
 					try {
@@ -1538,6 +1520,72 @@ next_label:;
 
 #undef SETTING_CASE
 
+		// Crash analysis walks arbitrary, possibly corrupted game memory and can hang
+		// (locks, bad linked lists, slow symbol loads). A hung handler freezes the game
+		// with an incomplete log, so a watchdog records where it stuck and ends the process.
+		constexpr DWORD HANDLER_TIMEOUT_MS = 120'000;
+		constexpr DWORD LOADER_LOCK_TIMEOUT_MS = 60'000;
+		constexpr DWORD LOADER_LOCK_WAIT_MS = 3'000;
+		constexpr std::size_t MAX_FALLBACK_FRAMES = 64;
+		// A full dump can take many minutes. Give the writer its own bounded
+		// interval and restart the analysis deadline when it returns.
+		constexpr DWORD FULL_DUMP_TIMEOUT_MS = 30 * 60 * 1000;
+		std::atomic<ULONGLONG> handlerDeadline{ 0 };
+		std::atomic_bool handlerDone{ false };
+		HANDLE handlerStartEvent{ nullptr };
+
+		DWORD WINAPI HandlerWatchdog(LPVOID) noexcept
+		{
+			// Created at install time: starting a thread inside a crashing process is unreliable.
+			::WaitForSingleObject(handlerStartEvent, INFINITE);
+			while (::GetTickCount64() < handlerDeadline.load() || ::IsDebuggerPresent()) {
+				if (handlerDone.load()) {
+					return 0;
+				}
+				::Sleep(250);
+			}
+			if (handlerDone.load()) {
+				return 0;
+			}
+			HandlerGuard::AppendNote("===== CRASH LOGGER TIMEOUT =====\nCrash analysis exceeded its time limit.");
+			::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
+			return 0;
+		}
+
+		// Ends a report whose handler threw. The note repeats the captured stack, which may not be printed yet.
+		void report_internal_error(std::shared_ptr<spdlog::logger>& a_log, std::filesystem::path& a_logPath, std::string_view a_error) noexcept
+		{
+			try {
+				if (!a_log) {
+					std::tie(a_log, a_logPath) = get_timestamped_log("crash-"sv, "crash log"s);
+					HandlerGuard::SetLogPath(a_logPath.c_str());
+				}
+				a_log->flush();
+				HandlerGuard::AppendNote(fmt::format("===== CRASH LOGGER INTERNAL ERROR =====\n{}", a_error).c_str());
+			} catch (...) {
+				::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
+			}
+		}
+
+		// The first thread in owns the report until it ends the process, uploads included. A fault
+		// inside the handler on that thread ends the process (the log is flushed per section).
+		void claim_report(const ::EXCEPTION_RECORD& a_fault)
+		{
+			static std::atomic<DWORD> owner{ 0 };
+			DWORD current = 0;
+			if (owner.compare_exchange_strong(current, ::GetCurrentThreadId())) {
+				return;
+			}
+			if (current != ::GetCurrentThreadId()) {
+				::Sleep(INFINITE);
+			}
+			char msg[160]{};
+			std::snprintf(msg, sizeof(msg), "===== CRASH LOGGER INTERNAL ERROR =====\nThe crash handler itself crashed: exception 0x%08lX at 0x%p.",
+				a_fault.ExceptionCode, a_fault.ExceptionAddress);
+			HandlerGuard::AppendNote(msg);
+			::TerminateProcess(::GetCurrentProcess(), EXIT_FAILURE);
+		}
+
 		std::int32_t __stdcall UnhandledExceptions(::EXCEPTION_POINTERS* a_exception) noexcept
 		{
 			// Stack overflow path: when the original crash is a stack overflow, the
@@ -1551,6 +1599,11 @@ next_label:;
 				::_resetstkoflw();
 			}
 
+			Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::HandlerEntered,
+				a_exception && a_exception->ExceptionRecord ? a_exception->ExceptionRecord->ExceptionCode : 0,
+				a_exception && a_exception->ExceptionRecord ? reinterpret_cast<std::uintptr_t>(a_exception->ExceptionRecord->ExceptionAddress) : 0);
+			Crash::FreezeWatchdog::StopForCrash();
+			const bool faultInSymbolLookup = Crash::PDB::BeginCrashReport();
 			const auto faultTicks = Crash::ModelDemandTracker::now_ticks();
 
 			// Install the SEH-to-C++ exception translator
@@ -1558,6 +1611,7 @@ next_label:;
 
 			std::filesystem::path crashLogPath;
 			std::shared_ptr<spdlog::logger> log;
+			bool limitedSystem = false;
 
 			try {
 				const auto& debugConfig = Settings::GetSingleton()->GetDebug();
@@ -1567,14 +1621,42 @@ next_label:;
 					if (IsDebuggerPresent())
 						DebugBreak();
 				}
-				static std::mutex sync;
-				const std::lock_guard l{ sync };
+				if (handlerStartEvent) {
+					handlerDeadline = ::GetTickCount64() + HANDLER_TIMEOUT_MS;
+					::SetEvent(handlerStartEvent);  // start the watchdog before any analysis can hang
+				}
+				claim_report(*a_exception->ExceptionRecord);
+				HandlerGuard::ContainCrtFailures();
 
-				const auto modules = Modules::get_loaded_modules();
-				const std::span cmodules{ modules.begin(), modules.end() };
+				// Create the log file before anything else so a failure later still leaves a file.
 				auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
 				log = logPtr;
 				crashLogPath = logPath;
+				Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::LogOpened);
+				HandlerGuard::SetLogPath(logPath.c_str());
+
+				const auto modules = Modules::get_loaded_modules();
+				const std::span cmodules{ modules.begin(), modules.end() };
+
+				std::optional<Callstack> callstack;
+				try {
+					callstack.emplace(*a_exception->ExceptionRecord, a_exception->ContextRecord);
+					for (const auto address : get_crash_frames(*callstack, *a_exception->ContextRecord, cmodules) | std::views::take(MAX_FALLBACK_FRAMES)) {
+						const auto mod = Introspection::get_module_for_pointer(address, cmodules);
+						HandlerGuard::AddFallbackFrame(mod ? mod->name() : "<no module>"sv,
+							reinterpret_cast<std::uintptr_t>(address) - (mod ? mod->address() : 0));
+					}
+				} catch (...) {
+					// Callstack construction failed, continue without it
+				}
+
+				const bool shuttingDown = HandlerGuard::ProcessShuttingDown();
+				const bool loaderLockStuck = !shuttingDown && HandlerGuard::LoaderLockStuck(LOADER_LOCK_WAIT_MS);
+				if (loaderLockStuck) {
+					Crash::PDB::AvoidDllLoads();
+					handlerDeadline = ::GetTickCount64() + LOADER_LOCK_TIMEOUT_MS;
+				}
+				limitedSystem = shuttingDown || loaderLockStuck;
 
 				// Clean up old logs
 				const auto& debug = Settings::GetSingleton()->GetDebug();
@@ -1586,6 +1668,7 @@ next_label:;
 				Memory::Request investigationRequest{};
 				bool investigationFailed = false;
 				if (debug.enableObjectInvestigation && a_exception && a_exception->ContextRecord) {
+					HandlerGuard::SetSection("object investigation");
 					try {
 						const bool shifted = !REL::Module::IsVR() && REL::Module::get().version() >= REL::Version(1, 6, 629, 0);
 						investigation.emplace(GetCurrentProcess(), shifted);
@@ -1601,8 +1684,14 @@ next_label:;
 					}
 				}
 
-				if (debug.crashLogWriteMinidump) {
+				if (debug.crashLogWriteMinidump && loaderLockStuck) {
+					log->critical("Minidump skipped: another thread holds the loader lock and starting the dump writer may hang."sv);
+				} else if (debug.crashLogWriteMinidump) {
+					HandlerGuard::SetSection("write_minidump");
+					if (debug.dumpMode == "full")
+						handlerDeadline = ::GetTickCount64() + FULL_DUMP_TIMEOUT_MS;
 					(void)write_minidump(*log, logPath, a_exception, investigation ? &investigationRequest : nullptr);
+					handlerDeadline = ::GetTickCount64() + HANDLER_TIMEOUT_MS;
 				}
 
 				// Collection to gather relevant objects during analysis
@@ -1612,15 +1701,14 @@ next_label:;
 					if (a_separate)
 						log->critical(""sv);
 					try {
-						// Add timeout protection to prevent hanging on bad operations
+						HandlerGuard::SetSection(a_name);
 						auto start = std::chrono::steady_clock::now();
-						constexpr auto timeout = std::chrono::seconds(30);
 
 						a_functor();
 
 						auto elapsed = std::chrono::steady_clock::now() - start;
 						if (elapsed > std::chrono::seconds(5)) {
-							log->critical("\t{}: completed in {:.1f}s (slow)"sv, a_name,
+							logger::warn("Crash report section {} took {:.1f} s"sv, a_name,
 								std::chrono::duration<double>(elapsed).count());
 						}
 					} catch (const std::exception& e) {
@@ -1633,6 +1721,15 @@ next_label:;
 
 				// Use common header logging function for crash info
 				log_common_header_info(*log, ""sv, "CRASH TIME:"sv);
+				if (faultInSymbolLookup) {
+					log->critical("Symbol names are omitted: the crash happened inside a Crash Logger symbol lookup."sv);
+				}
+				if (loaderLockStuck) {
+					log->critical("System details are omitted: another thread holds the Windows loader lock."sv);
+				}
+				if (shuttingDown) {
+					log->critical("The game was already exiting when this crash happened; system details are omitted."sv);
+				}
 				log->flush();
 
 				// Check for problematic modules early in crash log (for visibility in isolated crash log files)
@@ -1641,16 +1738,10 @@ next_label:;
 					log->flush();
 				}
 
-				// Construct callstack early so we can extract throw location for C++ exceptions
-				std::optional<Callstack> callstack;
 				std::string throwLocation;
-				try {
-					callstack.emplace(*a_exception->ExceptionRecord, a_exception->ContextRecord);
-					if (IsCppException(*a_exception->ExceptionRecord)) {
-						throwLocation = callstack->get_throw_location(cmodules);
-					}
-				} catch (...) {
-					// Callstack construction failed, continue without it
+				if (callstack && IsCppException(*a_exception->ExceptionRecord)) {
+					HandlerGuard::SetSection("throw_location");
+					throwLocation = callstack->get_throw_location(cmodules);
 				}
 
 				print([&]() { print_exception(*log, *a_exception->ExceptionRecord, cmodules, throwLocation, a_exception->ContextRecord); }, "print_exception");
@@ -1659,6 +1750,7 @@ next_label:;
 				Introspection::reset_analysis_state();
 
 				// Collect relevant objects from registers and stack (fast pass, no printing)
+				HandlerGuard::SetSection("collect_relevant_objects");
 				try {
 					// Collect from registers
 					const auto [regs, regAnalysis] = analyze_registers(*a_exception->ContextRecord, cmodules);
@@ -1691,14 +1783,15 @@ next_label:;
 
 				// Print relevant objects section (after exception, before other sections)
 				print([&]() { print_relevant_objects_section(*log, relevantObjects); }, "print_relevant_objects");
-				print([&]() { print_recent_model_demands_section(*log, faultTicks); }, "print_recent_model_demands", false);
-				print([&]() { print_model_paths_section(*log, *a_exception->ContextRecord); }, "print_model_paths", false);
+				print([&]() { print_model_loading_section(*log, faultTicks, *a_exception->ContextRecord); }, "print_model_loading", false);
 
 				print([&]() { print_process_info(*log); }, "print_process_info");
 				print([&]() { print_thread_context(*log, callstack ? &(*callstack) : nullptr, cmodules); }, "print_thread_context");
-				print([&]() { print_sysinfo(*log); }, "print_sysinfo");
-				if (REL::Module::IsVR())
-					print([&]() { print_vrinfo(*log); }, "print_vrinfo");
+				if (!limitedSystem) {
+					print([&]() { print_sysinfo(*log); }, "print_sysinfo");
+					if (REL::Module::IsVR())
+						print([&]() { print_vrinfo(*log); }, "print_vrinfo");
+				}
 
 				print([&]() {
 					try {
@@ -1732,8 +1825,15 @@ next_label:;
 					}
 				},
 					"hybrid_callstack");
+				if (callstack) {
+					print([&]() { print_main_thread(*log, get_crash_frames(*callstack, *a_exception->ContextRecord, cmodules), cmodules); }, "print_main_thread", false);
+				}
+
+				print([&]() { print_game_state(*log); }, "print_game_state");
+				print([&]() { print_missing_masters(*log); }, "print_missing_masters", false);
 
 				// Analyze registers and stack first, then backfill, then print
+				HandlerGuard::SetSection("analyze_registers_and_stack");
 				try {
 					// Helper struct for uniform backfill processing
 					struct AnalysisBlock
@@ -1803,75 +1903,29 @@ next_label:;
 				}
 				print([&]() { print_modules(*log, cmodules); }, "print_modules");
 				print([&]() { print_xse_plugins(*log, cmodules); }, "print_xse_plugins");
-				print([&]() { print_game_state(*log); }, "print_game_state");
 				print([&]() { print_plugins(*log); }, "print_plugins");
-				print([&]() { print_missing_masters(*log); }, "print_missing_masters", false);
 
+				if (!faultInSymbolLookup && Crash::PDB::LookupsDisabled()) {
+					log->critical("Some symbol names are omitted: a symbol lookup lock stayed busy."sv);
+				}
 				// Ensure all log data is written to disk before we try to open the file
 				log->flush();
+				handlerDone.store(true);
+				Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::HandlerDone);
 
 			} catch (const SEHException& se) {
-				// Log the SEH exception to the existing log (or create new if needed)
-				// Wrap in try-catch to prevent std::terminate from noexcept function
-				try {
-					if (!log) {
-						auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
-						log = logPtr;
-						crashLogPath = logPath;
-					}
-					log->critical("");
-					log->critical("===== CRASH LOGGER INTERNAL ERROR =====");
-					log->critical("SEH Exception occurred during crash log generation: {} (Code: 0x{:X})", se.what(), se.code());
-					log->critical("The crash log above may be incomplete.");
-					log->flush();
-				} catch (...) {
-					// Last resort: can't create logger or log failed, just terminate
-					TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
-					return EXCEPTION_CONTINUE_SEARCH;
-				}
+				report_internal_error(log, crashLogPath, fmt::format("SEH exception during crash log generation: {} (Code: 0x{:X})", se.what(), se.code()));
 			} catch (const std::exception& e) {
-				// Log the C++ exception to the existing log (or create new if needed)
-				// Wrap in try-catch to prevent std::terminate from noexcept function
-				try {
-					if (!log) {
-						auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
-						log = logPtr;
-						crashLogPath = logPath;
-					}
-					log->critical("");
-					log->critical("===== CRASH LOGGER INTERNAL ERROR =====");
-					log->critical("C++ exception occurred during crash log generation: {}", e.what());
-					log->critical("The crash log above may be incomplete.");
-					log->flush();
-				} catch (...) {
-					// Last resort: can't create logger or log failed, just terminate
-					TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
-					return EXCEPTION_CONTINUE_SEARCH;
-				}
+				report_internal_error(log, crashLogPath, fmt::format("C++ exception during crash log generation: {}", e.what()));
 			} catch (...) {
-				// Catch any other unknown exception to the existing log (or create new if needed)
-				// Wrap in try-catch to prevent std::terminate from noexcept function
-				try {
-					if (!log) {
-						auto [logPtr, logPath] = get_timestamped_log("crash-"sv, "crash log"s);
-						log = logPtr;
-						crashLogPath = logPath;
-					}
-					log->critical("");
-					log->critical("===== CRASH LOGGER INTERNAL ERROR =====");
-					log->critical("Unknown exception occurred during crash log generation");
-					log->critical("The crash log above may be incomplete.");
-					log->flush();
-				} catch (...) {
-					// Last resort: can't create logger or log failed, just terminate
-					TerminateProcess(GetCurrentProcess(), EXIT_FAILURE);
-					return EXCEPTION_CONTINUE_SEARCH;
-				}
+				report_internal_error(log, crashLogPath, "Unknown exception during crash log generation");
 			}
+
+			handlerDone.store(true);
 
 			// Upload crash log to pastebin if enabled
 			bool uploadedToWeb = false;
-			if (Settings::GetSingleton()->GetDebug().autoUploadCrashLog) {
+			if (!limitedSystem && Settings::GetSingleton()->GetDebug().autoUploadCrashLog) {
 				try {
 					const auto pasteUrl = upload_log_to_pastebin(crashLogPath);
 					if (!pasteUrl.empty()) {
@@ -1886,7 +1940,7 @@ next_label:;
 			}
 
 			// Auto-open crash log if enabled (skip if uploaded to web to avoid focus stealing)
-			if (!uploadedToWeb) {
+			if (!uploadedToWeb && !limitedSystem) {
 				auto_open_log(crashLogPath);
 			}
 
@@ -1894,31 +1948,97 @@ next_label:;
 			return EXCEPTION_CONTINUE_SEARCH;
 		}
 
+		void ReportCrtFailure(unsigned long a_code, void* a_address)
+		{
+			::CONTEXT context{};
+			::RtlCaptureContext(&context);
+			::EXCEPTION_RECORD record{};
+			record.ExceptionCode = a_code;
+			record.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+			record.ExceptionAddress = a_address;
+			::EXCEPTION_POINTERS pointers{ &record, &context };
+			UnhandledExceptions(&pointers);  // logs + TerminateProcess; never returns
+		}
+
 		std::int32_t _stdcall VectoredExceptions(::EXCEPTION_POINTERS* a_exception) noexcept
 		{
+			const auto code = a_exception && a_exception->ExceptionRecord ? a_exception->ExceptionRecord->ExceptionCode : 0u;
+
+			// Record fatal-class exceptions so a later session can tell whether
+			// the process died before our handler ran.
+			if (Crash::Breadcrumb::IsFatalClass(code)) {
+				Crash::Breadcrumb::Mark(Crash::Breadcrumb::Kind::FatalException, code,
+					reinterpret_cast<std::uintptr_t>(a_exception->ExceptionRecord->ExceptionAddress));
+			}
+
 			// Keep our top-level filter installed (defends against other plugins / ENB
-			// overwriting SetUnhandledExceptionFilter).
-			::SetUnhandledExceptionFilter(reinterpret_cast<::LPTOP_LEVEL_EXCEPTION_FILTER>(&UnhandledExceptions));
+			// overwriting SetUnhandledExceptionFilter). Skip the benign, very frequent
+			// debugger name/print exceptions: re-arming on each of them
+			// adds needless contention in a process that raises thousands per second.
+			if (code != 0x406D1388 && code != 0x40010006 && code != 0x4001000A) {
+				::SetUnhandledExceptionFilter(reinterpret_cast<::LPTOP_LEVEL_EXCEPTION_FILTER>(&UnhandledExceptions));
+			}
 
 			// __fastfail and /GS-cookie failures bypass SetUnhandledExceptionFilter; VEH catches them.
-			// Guard prevents re-entry if logging itself trips a fast-fail.
+			// Continuing the search would end the process while another thread writes its report, so
+			// every one enters the handler, which waits for that report or stops on re-entry.
 			if (a_exception && a_exception->ExceptionRecord) {
 				switch (a_exception->ExceptionRecord->ExceptionCode) {
 				case 0xC0000409:  // STATUS_STACK_BUFFER_OVERRUN (__fastfail, /GS, abort)
 				case 0xC0000602:  // STATUS_FAIL_FAST_EXCEPTION
-					{
-						static std::atomic_bool handling{ false };
-						bool expected = false;
-						if (handling.compare_exchange_strong(expected, true)) {
-							UnhandledExceptions(a_exception);  // logs + TerminateProcess; never returns
-						}
-						break;
-					}
+				case 0xC0000374:  // STATUS_HEAP_CORRUPTION (RtlReportFatalFailure, same fastfail path)
+					UnhandledExceptions(a_exception);
+					break;
 				default:
 					break;
 				}
 			}
 			return EXCEPTION_CONTINUE_SEARCH;
+		}
+
+		using RaiseException_t = ::LONG(NTAPI*)(::PEXCEPTION_RECORD, ::PCONTEXT, ::BOOLEAN);
+		RaiseException_t g_raiseException = nullptr;
+
+		::LONG NTAPI SecondChanceExceptions(::PEXCEPTION_RECORD a_record, ::PCONTEXT a_context, ::BOOLEAN a_firstChance)
+		{
+			// Second chance = dispatch found no handler, so the top-level filter never ran: the stack walk stopped at
+			// code without unwind data (hook or JIT stubs) before it reached the thread start.
+			if (!a_firstChance && a_record && a_context && !::IsDebuggerPresent()) {
+				::EXCEPTION_POINTERS pointers{ a_record, a_context };
+				UnhandledExceptions(&pointers);  // logs + TerminateProcess; never returns
+			}
+			return g_raiseException(a_record, a_context, a_firstChance);
+		}
+
+		void InstallSecondChanceHook()
+		{
+			auto* const target = reinterpret_cast<std::uint8_t*>(::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtRaiseException"));
+
+			// mov r10, rcx; mov eax, <syscall>; test byte ptr [7FFE0308h], 1; jne +3; syscall; ret; int 2Eh; ret
+			static constexpr std::array<std::int16_t, 24> kExpected{ 0x4C, 0x8B, 0xD1, 0xB8, -1, -1, 0x00, 0x00, 0xF6, 0x04, 0x25, 0x08, 0x03, 0xFE, 0x7F, 0x01, 0x75, 0x03, 0x0F, 0x05, 0xC3, 0xCD, 0x2E, 0xC3 };
+			if (!target || !std::equal(kExpected.begin(), kExpected.end(), target, [](std::int16_t a_expected, std::uint8_t a_byte) { return a_expected < 0 || a_expected == a_byte; })) {
+				logger::warn("skipping second-chance exception hook: NtRaiseException signature mismatch"sv);
+				return;
+			}
+
+			// The first 16 bytes are the two movs and the test, all position-independent.
+			constexpr std::size_t kDisplaced = 16;
+			PrologueTrampoline stub({ target, kDisplaced }, reinterpret_cast<std::uintptr_t>(target) + kDisplaced);
+			stub.ready();
+			g_raiseException = reinterpret_cast<RaiseException_t>(SKSE::GetTrampoline().allocate(stub));
+
+			// ntdll is out of rel32 range of the trampoline: jmp [rip+0] with the absolute target.
+			std::array<std::uint8_t, kDisplaced> patch{ 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00 };
+			const auto hook = reinterpret_cast<std::uintptr_t>(&SecondChanceExceptions);
+			std::memcpy(patch.data() + 6, &hook, sizeof(hook));
+			std::fill(patch.begin() + 14, patch.end(), static_cast<std::uint8_t>(0xCC));
+			REL::safe_write(reinterpret_cast<std::uintptr_t>(target), patch.data(), patch.size());
+			if (std::memcmp(target, patch.data(), patch.size()) != 0) {
+				logger::warn("skipping second-chance exception hook: could not patch NtRaiseException"sv);
+				return;
+			}
+
+			logger::info("installed second-chance exception hook"sv);
 		}
 	}  // namespace
 
@@ -1940,6 +2060,19 @@ next_label:;
 			::SetThreadStackGuarantee(&stackGuarantee);
 		}
 
+		mainThreadId = ::GetCurrentThreadId();  // SKSE loads plugins on the main thread
+
+		// Report what the previous session left behind, then start recording this one.
+		Crash::Breadcrumb::Install(crashPath);
+
+		// The watchdog waits for the handler to start; see HandlerWatchdog.
+		handlerStartEvent = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+		if (handlerStartEvent) {
+			if (const auto thread = ::CreateThread(nullptr, 0, HandlerWatchdog, nullptr, 0, nullptr)) {
+				::CloseHandle(thread);
+			}
+		}
+
 		// Install crash handlers
 		const auto success =
 			::AddVectoredExceptionHandler(1, reinterpret_cast<::PVECTORED_EXCEPTION_HANDLER>(&VectoredExceptions));
@@ -1947,6 +2080,11 @@ next_label:;
 			util::report_and_fail("failed to install vectored exception handler"sv);
 		}
 		logger::info("installed crash handlers"sv);
+
+		InstallSecondChanceHook();
+		HandlerGuard::ReportCrtFailures(&ReportCrtFailure);
+		Crash::PDB::Preload();
+		Crash::FileHash::Preload();
 
 		// Start hotkey monitoring thread
 		StartHotkeyMonitoring();

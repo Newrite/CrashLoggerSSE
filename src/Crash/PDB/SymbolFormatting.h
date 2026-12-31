@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <mutex>
 #include <string>
 #include <string_view>
 
@@ -44,8 +43,7 @@ namespace Crash::PDB::detail
 	{
 		if (symbol.empty() || symbol.front() != L'?')
 			return symbol;
-		static std::mutex sync;
-		std::lock_guard lock(sync);
+		// PdbHandler serializes DbgHelp calls with its crash-aware timed lock.
 		std::array<wchar_t, 0x2000> buffer{};
 		DWORD flags = UNDNAME_NO_LEADING_UNDERSCORES | UNDNAME_NO_MS_KEYWORDS |
 		              UNDNAME_NO_ALLOCATION_MODEL | UNDNAME_NO_ALLOCATION_LANGUAGE | UNDNAME_NO_THISTYPE |

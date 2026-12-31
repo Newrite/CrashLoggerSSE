@@ -22,13 +22,15 @@ int wmain(int argc, wchar_t** argv)
 	const auto current = root / "crash-2026-01-02-00-00-00-pid1.dmp";
 	const auto other = root / "crash-2026-01-02-00-00-00-pid2.dmp";
 	const auto manual = root / "threaddump-2026-01-01-00-00-00.dmp";
+	const auto freeze = root / "freezedump-2026-01-02-00-00-00-pid1.dmp";
+	const auto staleFreeze = root / "freezedump-2026-01-01-00-00-00.dmp";
 	const auto unrelated = root / "crash-archive.dmp";
 	const auto partial = root / "crash-2026-01-01-00-00-00.dmp.9.partial";
 	auto log = current;
 	log.replace_extension(".log");
 	auto previous = old;
 	previous.replace_extension(".log");
-	for (const auto& file : { old, current, other, manual, unrelated, partial, log, previous }) {
+	for (const auto& file : { old, current, other, manual, freeze, staleFreeze, unrelated, partial, log, previous }) {
 		if (!(std::ofstream(file) << "fixture"))
 			return 1;
 	}
@@ -71,6 +73,8 @@ int wmain(int argc, wchar_t** argv)
 	if (prune(physicalDump, 1) || fs::exists(other) || !fs::exists(current))
 		return 13;
 
+	if (prune(freeze, 1) || fs::exists(staleFreeze) || !fs::exists(freeze) || !fs::exists(manual) || !fs::exists(current))
+		return 14;
 	fs::remove_all(root, ec);
 	if (ec)
 		return 9;

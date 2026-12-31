@@ -26,169 +26,166 @@ namespace Crash
 	static std::atomic<bool> g_stopHotkeyThread{ false };
 	static std::jthread g_hotkeyThread;
 
+	namespace
+	{
+		// Copies up to a_size bytes from a_address one page at a time and returns how many were copied,
+		// because a single read that runs past the top of a thread's stack fails as a whole.
+		std::size_t ReadStack(std::uintptr_t a_address, void* a_out, std::size_t a_size) noexcept
+		{
+			constexpr std::uintptr_t PAGE_SIZE = 0x1000;
+			auto* const out = static_cast<std::byte*>(a_out);
+			std::size_t copied = 0;
+			while (copied < a_size) {
+				const auto address = a_address + copied;
+				const auto chunk = std::min<std::size_t>(a_size - copied, PAGE_SIZE - (address & (PAGE_SIZE - 1)));
+				SIZE_T read = 0;
+				if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address), out + copied, chunk, &read)) {
+					return copied + read;
+				}
+				copied += read;
+				if (read != chunk) {
+					break;
+				}
+			}
+			return copied;
+		}
+
+		// Takes the thread's registers and top of stack while it is suspended. A suspended thread may
+		// hold the heap, loader or logger lock, so nothing here allocates or takes a lock: anything
+		// that does (symbols, strings, logging) would deadlock the dump the moment it needs that lock.
+		bool CaptureThread(DWORD a_threadId, ::CONTEXT& a_ctx, std::span<std::size_t> a_stack, std::size_t& a_stackCount) noexcept
+		{
+			const auto thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
+				FALSE, a_threadId);
+			if (!thread) {
+				return false;
+			}
+			bool ok = false;
+			if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+				a_ctx.ContextFlags = CONTEXT_FULL;
+				if (GetThreadContext(thread, &a_ctx)) {
+					a_stackCount = ReadStack(a_ctx.Rsp, a_stack.data(), a_stack.size_bytes()) / sizeof(std::size_t);
+					ok = true;
+				}
+				ResumeThread(thread);
+			}
+			CloseHandle(thread);
+			return ok;
+		}
+	}
+
 	std::optional<ThreadData> CollectThreadData(DWORD threadId, size_t index,
 		std::span<const module_pointer> a_modules, const std::string& processName, const std::filesystem::path& pluginDir)
 	{
-		ThreadData data{ threadId, index, {}, 0 };
+		constexpr std::size_t UNWIND_QWORDS = 32768;  // 256KB
+		constexpr std::size_t SCAN_QWORDS = 512;      // 4KB
 
-		HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
-			FALSE, threadId);
-		if (!thread) {
+		ThreadData data{ threadId, index, {}, 0, std::make_shared<ThreadSnapshot>() };
+		auto& snapshot = *data.snapshot;
+		snapshot.stack.resize(UNWIND_QWORDS);
+
+		std::size_t stackCount = 0;
+		if (!CaptureThread(threadId, snapshot.ctx, snapshot.stack, stackCount)) {
 			return std::nullopt;
 		}
 
-		// Suspend for stable capture
-		DWORD suspendCount = SuspendThread(thread);
-		if (suspendCount == static_cast<DWORD>(-1)) {
-			CloseHandle(thread);
-			return std::nullopt;
-		}
-
+		// The thread is running again; everything below is free to allocate.
+		const auto& ctx = snapshot.ctx;
+		snapshot.stack.resize(stackCount);
+		snapshot.callers = unwind_from_stack_copy(ctx, snapshot.stack);
+		snapshot.stack.resize(std::min(stackCount, SCAN_QWORDS));
+		snapshot.stack.shrink_to_fit();
 		try {
-			// Get thread context
-			CONTEXT ctx{};
-			ctx.ContextFlags = CONTEXT_FULL;
+			const auto rip_mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(ctx.Rip), a_modules);
+			if (rip_mod && rip_mod->in_range(reinterpret_cast<void*>(ctx.Rip))) {
+				std::string ripModName(rip_mod->name().data(), rip_mod->name().size());
+				data.callstackModules.push_back(ripModName);
+				if (ripModName == processName ||
+					(ripModName.ends_with(".dll") && std::filesystem::exists(pluginDir / ripModName))) {
+					data.priority = 2;  // RIP in game module
+				}
+			}
 
-			if (GetThreadContext(thread, &ctx)) {
-				// Collect callstack modules and determine priority
-				try {
-					// Check RIP first
-					const auto rip_mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(ctx.Rip), a_modules);
-					if (rip_mod && rip_mod->in_range(reinterpret_cast<void*>(ctx.Rip))) {
-						std::string ripModName(rip_mod->name().data(), rip_mod->name().size());
-						data.callstackModules.push_back(ripModName);
-						if (ripModName == processName ||
-							(ripModName.ends_with(".dll") && std::filesystem::exists(pluginDir / ripModName))) {
-							data.priority = 2;  // RIP in game module
+			for (const auto addr : snapshot.stack) {
+				const auto mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(addr), a_modules);
+				if (mod && mod->in_range(reinterpret_cast<void*>(addr))) {
+					std::string modName(mod->name().data(), mod->name().size());
+					if (std::find(data.callstackModules.begin(), data.callstackModules.end(), modName) == data.callstackModules.end()) {
+						data.callstackModules.push_back(modName);
+						if (data.priority < 2 && (modName == processName ||
+													 (modName.ends_with(".dll") && std::filesystem::exists(pluginDir / modName)))) {
+							data.priority = data.priority == 0 ? 1 : data.priority;  // Any in stack, but not overriding RIP priority
 						}
 					}
-
-					// Walk stack from captured CONTEXT's RSP
-					const auto rsp = reinterpret_cast<const std::size_t*>(ctx.Rsp);
-					constexpr size_t MAX_STACK_SCAN = 512;  // 4KB of stack
-
-					for (size_t i = 0; i < MAX_STACK_SCAN; ++i) {
-						const auto addr = rsp[i];
-						const auto mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(addr), a_modules);
-						if (mod && mod->in_range(reinterpret_cast<void*>(addr))) {
-							std::string modName(mod->name().data(), mod->name().size());
-							if (std::find(data.callstackModules.begin(), data.callstackModules.end(), modName) == data.callstackModules.end()) {
-								data.callstackModules.push_back(modName);
-								if (data.priority < 2 && (modName == processName ||
-															 (modName.ends_with(".dll") && std::filesystem::exists(pluginDir / modName)))) {
-									data.priority = data.priority == 0 ? 1 : data.priority;  // Any in stack, but not overriding RIP priority
-								}
-							}
-						}
-					}
-				} catch (...) {
-					// Failed to walk stack, but continue
 				}
 			}
 		} catch (...) {
-			// Exception during collection
+			// Failed to walk the stack, but continue
 		}
 
-		// Resume thread
-		ResumeThread(thread);
-		CloseHandle(thread);
-
 		return data;
+	}
+
+	void print_thread_stack(spdlog::logger& a_log, const ThreadData& a_data, std::span<const module_pointer> a_modules)
+	{
+		print_hybrid_callstack(a_log, a_data.snapshot->callers, a_data.snapshot->stack, a_modules);
 	}
 
 	void DumpSingleThread(spdlog::logger& a_log, const ThreadData& data,
 		std::span<const module_pointer> a_modules)
 	{
-		a_log.critical("===== THREAD {} (ID: {}) ====="sv, data.index, data.id);
+		a_log.critical("===== THREAD {} (ID: {}){} ====="sv, data.index, data.id, data.id == mainThreadId ? " [MAIN THREAD]"sv : ""sv);
 
-		HANDLE thread = OpenThread(THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME | THREAD_QUERY_INFORMATION,
-			FALSE, data.id);
-		if (!thread) {
-			a_log.critical("\tFailed to open thread (Error: {})"sv, GetLastError());
-			a_log.critical(""sv);
-			return;
-		}
-
-		// Suspend for stable capture
-		DWORD suspendCount = SuspendThread(thread);
-		if (suspendCount == static_cast<DWORD>(-1)) {
-			a_log.critical("\tFailed to suspend thread"sv);
-			CloseHandle(thread);
+		if (!data.snapshot) {
+			a_log.critical("	No thread snapshot"sv);
 			a_log.critical(""sv);
 			return;
 		}
 
 		try {
-			// Get thread context
-			CONTEXT ctx{};
-			ctx.ContextFlags = CONTEXT_FULL;
+			const auto& ctx = data.snapshot->ctx;
 
-			if (GetThreadContext(thread, &ctx)) {
-				// Print registers WITH introspection (shared DRY code)
-				// This will show what objects/locks each register points to
-				print_registers_safe(a_log, ctx, a_modules);
-				a_log.critical(""sv);
+			// Each thread has its own registers, so a "See RAX" must not point at another thread's.
+			Introspection::reset_analysis_state();
+			// Print registers WITH introspection (shared DRY code)
+			print_registers_safe(a_log, ctx, a_modules);
+			a_log.critical(""sv);
 
-				a_log.critical("\tCALLSTACK:"sv);
-				try {
-					// Collect stack frames: RIP first, then scan stack for return addresses
-					std::vector<const void*> frames;
-					frames.reserve(65);  // RIP + up to 64 stack frames
-
-					// Add RIP (current instruction pointer)
-					frames.push_back(reinterpret_cast<const void*>(ctx.Rip));
-
-					// Walk stack from captured CONTEXT's RSP
-					// Scan stack memory for return addresses (limit scan to 4KB / 512 qwords)
-					try {
-						const auto rsp = reinterpret_cast<const std::size_t*>(ctx.Rsp);
-						constexpr size_t MAX_FRAMES = 64;
-						constexpr size_t MAX_STACK_SCAN = 512;  // 4KB of stack
-
-						for (size_t i = 0; i < MAX_STACK_SCAN && frames.size() < MAX_FRAMES + 1; ++i) {
-							const auto addr = rsp[i];
-							const auto mod = Introspection::get_module_for_pointer(reinterpret_cast<void*>(addr), a_modules);
-							if (mod && mod->in_range(reinterpret_cast<void*>(addr))) {
-								frames.push_back(reinterpret_cast<const void*>(addr));
-							}
-						}
-					} catch (...) {
-						// Stack scan failed, continue with just RIP
-					}
-
-					// Print detailed callstack with PDB symbols and assembly (shared DRY code)
-					print_callstack(a_log, frames, a_modules);
-
-				} catch (const std::exception& e) {
-					a_log.critical("\t\tCallstack error: {}"sv, e.what());
-				} catch (...) {
-					a_log.critical("\t\tStack walk may be incomplete due to access violations"sv);
-				}
-			} else {
-				a_log.critical("\tFailed to get thread context (Error: {})"sv, GetLastError());
+			try {
+				print_thread_stack(a_log, data, a_modules);
+			} catch (const std::exception& e) {
+				a_log.critical("		Callstack error: {}"sv, e.what());
+			} catch (...) {
+				a_log.critical("		Stack walk may be incomplete"sv);
 			}
 		} catch (...) {
-			a_log.critical("\tException during thread dump"sv);
+			a_log.critical("	Exception during thread dump"sv);
 		}
 
-		// Resume thread
-		ResumeThread(thread);
-		CloseHandle(thread);
 		a_log.critical(""sv);
+		a_log.flush();  // keep partial output on disk if a later thread stalls
 	}
 
-	void WriteAllThreadsDump()
+	bool WriteAllThreadsDump(std::string_view a_trigger, std::string_view a_context, bool a_interactive)
 	{
+		// Two writers capturing at once could suspend each other and never resume.
+		static std::mutex writerMutex;
+		const std::lock_guard lock{ writerMutex };
+
 		try {
-			// Create log file
-			auto [log, logPath] = get_timestamped_log("threaddump-"sv, "thread dump"s);
+			const auto prefix = a_interactive ? "threaddump-"sv : "freezedump-"sv;
+			auto [log, logPath] = get_timestamped_log(prefix, "thread dump"s);
 
 			// Clean up old thread dumps
 			const auto& debug = Settings::GetSingleton()->GetDebug();
 			if (const auto error = Reports::prune(logPath, debug.maxCrashLogs))
 				log->warn("Log retention failed (error {})", error.value());
 
-			log_common_header_info(*log, "THREAD DUMP (Manual Trigger)", "TIME:"sv);
+			log_common_header_info(*log, std::format("THREAD DUMP ({})", a_trigger), "TIME:"sv);
+			if (!a_context.empty()) {
+				log->critical("{}"sv, a_context);
+				log->critical(""sv);
+			}
 
 			// Get loaded modules
 			const auto modules = Modules::get_loaded_modules();
@@ -204,7 +201,7 @@ namespace Crash
 			if (snapshot == INVALID_HANDLE_VALUE) {
 				log->critical("Failed to create thread snapshot"sv);
 				log->flush();
-				return;
+				return false;
 			}
 
 			THREADENTRY32 te{};
@@ -240,9 +237,12 @@ namespace Crash
 				}
 			}
 
-			// Sort threads: by priority descending (2 > 1 > 0), then by index
+			// Sort threads: main thread first, then by priority descending (2 > 1 > 0), then by index
 			std::sort(threadDataList.begin(), threadDataList.end(),
 				[](const ThreadData& a, const ThreadData& b) {
+					if ((a.id == mainThreadId) != (b.id == mainThreadId)) {
+						return a.id == mainThreadId;
+					}
 					if (a.priority != b.priority) {
 						return a.priority > b.priority;
 					}
@@ -278,18 +278,22 @@ namespace Crash
 				dumpPath.replace_extension(".dmp");
 				message.append(dumpPath.string());
 			}
-			RE::DebugMessageBox(message.c_str());
-			RE::ConsoleLog::GetSingleton()->Print(message.c_str());
 			logger::info("{}", message);
 
-			// Auto-open thread dump log if enabled
-			auto_open_log(logPath);
-
+			// Touching UI and spawning viewers is only safe for a user-requested dump; an automatic
+			// freeze dump runs while the main thread may be stuck.
+			if (a_interactive) {
+				RE::DebugMessageBox(message.c_str());
+				RE::ConsoleLog::GetSingleton()->Print(message.c_str());
+				auto_open_log(logPath);
+			}
+			return true;
 		} catch (const std::exception& e) {
 			logger::error("Failed to write thread dump: {}"sv, e.what());
 		} catch (...) {
 			logger::error("Failed to write thread dump: unknown error"sv);
 		}
+		return false;
 	}
 
 	void HotkeyMonitorThreadFunction()

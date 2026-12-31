@@ -48,6 +48,88 @@ namespace Crash
 	{
 		std::atomic<bool> symcacheChecked = false;
 		std::atomic<bool> symcacheValid = false;
+
+		namespace
+		{
+			constexpr auto kLockPoll = std::chrono::milliseconds(100);
+			constexpr auto kCrashLockWait = std::chrono::seconds(30);
+
+			thread_local int t_lookupDepth = 0;
+			std::atomic<bool> g_lookupsDisabled{ false };
+			std::atomic<bool> g_crashReporting{ false };
+			std::atomic<bool> g_avoidDllLoads{ false };
+			std::timed_mutex g_undecorateMutex;
+			IClassFactory* g_diaFactory{ nullptr };
+
+			struct LookupScope
+			{
+				LookupScope() noexcept { ++t_lookupDepth; }
+				~LookupScope() { --t_lookupDepth; }
+				LookupScope(const LookupScope&) = delete;
+				LookupScope& operator=(const LookupScope&) = delete;
+			};
+
+			// Returns an unlocked lock when lookups are disabled before or while waiting, or when a crash report
+			// waits longer than kCrashLockWait, since the owner may have faulted or hung.
+			[[nodiscard]] std::unique_lock<std::timed_mutex> lock_for_lookup(std::timed_mutex& a_mutex)
+			{
+				std::unique_lock lock{ a_mutex, std::defer_lock };
+				std::optional<std::chrono::steady_clock::time_point> deadline;
+				while (!lock.try_lock_for(kLockPoll)) {
+					if (g_lookupsDisabled) {
+						break;
+					}
+					if (g_crashReporting) {
+						const auto now = std::chrono::steady_clock::now();
+						if (!deadline) {
+							deadline = now + kCrashLockWait;
+						} else if (now >= *deadline) {
+							g_lookupsDisabled = true;
+							break;
+						}
+					}
+				}
+				if (lock && g_lookupsDisabled) {
+					lock.unlock();
+				}
+				return lock;
+			}
+		}
+
+		bool BeginCrashReport() noexcept
+		{
+			g_crashReporting = true;
+			if (t_lookupDepth > 0) {
+				g_lookupsDisabled = true;
+				return true;
+			}
+			return false;
+		}
+
+		bool LookupsDisabled() noexcept
+		{
+			return g_lookupsDisabled;
+		}
+
+		void AvoidDllLoads() noexcept
+		{
+			g_avoidDllLoads = true;
+			if (!g_diaFactory) {
+				g_lookupsDisabled = true;
+			}
+		}
+
+		void Preload()
+		{
+			const auto path = std::filesystem::absolute(std::filesystem::path{ sPluginPath } / "msdia140.dll");
+			const auto module = ::LoadLibraryW(path.c_str());
+			const auto getClassObject = module ? reinterpret_cast<LPFNGETCLASSOBJECT>(::GetProcAddress(module, "DllGetClassObject")) : nullptr;
+			if (!getClassObject || FAILED(getClassObject(CLSID_DiaSource, IID_IClassFactory, reinterpret_cast<void**>(&g_diaFactory)))) {
+				g_diaFactory = nullptr;
+				logger::warn("Could not preload {}; symbol lookups will load it on demand"sv, path.string());
+			}
+		}
+
 		//https://stackoverflow.com/questions/6284524/bstr-to-stdstring-stdwstring-and-vice-versa
 		std::string ConvertWCSToMBS(const wchar_t* pstr, long wslen)
 		{
@@ -117,18 +199,31 @@ namespace Crash
 
 		[[nodiscard]] std::string demangle(const std::wstring& mangled)
 		{
+			// Early return for non-mangled names (Microsoft mangled names start with '?')
+			if (mangled.empty() || mangled[0] != L'?' || g_lookupsDisabled) {
+				return utf16_to_utf8(mangled);
+			}
+
+			LookupScope scope;
+			const auto lock = lock_for_lookup(g_undecorateMutex);
+			if (!lock) {
+				return utf16_to_utf8(mangled);
+			}
 			return utf16_to_utf8(detail::function_name(mangled, Settings::GetSingleton()->GetDebug().verbosePdbOutput));
 		}
 
 		// Overload for std::string (narrow string) - now handles RTTI and MSVC symbols
 		[[nodiscard]] std::string demangle(const std::string& mangled)
 		{
-			if (mangled.empty())
+			if (mangled.empty() || g_lookupsDisabled)
 				return mangled;
+			LookupScope scope;
 			if (mangled[0] == '.') {
 				// RTTI type descriptor: skip the leading dot
-				static std::mutex m;
-				std::lock_guard lock{ m };
+				const auto lock = lock_for_lookup(g_undecorateMutex);
+				if (!lock) {
+					return mangled;
+				}
 				std::array<char, 0x1000> buf{ '\0' };
 				// Use UNDNAME_NAME_ONLY to get just the type name
 				const auto len = UnDecorateSymbolName(
@@ -433,8 +528,8 @@ namespace Crash
 		// is frequently NOT the one in that searchPath (e.g. it prefers a SkyrimVR.pdb sitting next
 		// to the exe over the Data/SKSE/Plugins copy). Logging only the searchPath is misleading;
 		// NotifyOpenPDB reports the real file. Restrict* methods return S_OK to keep the default
-		// (NULL-callback) access behavior. Stack-allocated for a synchronous loadDataForExe call,
-		// so AddRef/Release are no-ops.
+		// (NULL-callback) access behavior, except that a symbol server needs symsrv.dll. Stack-allocated
+		// for a synchronous loadDataForExe call, so AddRef/Release are no-ops.
 		class DiaLoadLogger : public IDiaLoadCallback2
 		{
 		public:
@@ -465,7 +560,7 @@ namespace Crash
 				return S_OK;
 			}
 			HRESULT STDMETHODCALLTYPE RestrictRegistryAccess() override { return S_OK; }
-			HRESULT STDMETHODCALLTYPE RestrictSymbolServerAccess() override { return S_OK; }
+			HRESULT STDMETHODCALLTYPE RestrictSymbolServerAccess() override { return g_avoidDllLoads ? E_FAIL : S_OK; }
 			HRESULT STDMETHODCALLTYPE RestrictOriginalPathAccess() override { return S_OK; }
 			HRESULT STDMETHODCALLTYPE RestrictReferencePathAccess() override { return S_OK; }
 			HRESULT STDMETHODCALLTYPE RestrictDBGAccess() override { return S_OK; }
@@ -482,9 +577,24 @@ namespace Crash
 
 			~PdbSession()
 			{
+				// CoUninitialize can unload msdia140.dll, so nothing from it may be released after that.
+				globalSymbol.Release();
+				pSession.Release();
+				pSource.Release();
 				if (com_initialized_here) {
 					CoUninitialize();
 				}
+			}
+
+			bool initialize_com(std::string_view a_name, uintptr_t a_offset)
+			{
+				const HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+				if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
+					logger::info("Failed to initialize COM library for dll {}+{:07X}\t{}", a_name, a_offset, print_hr_failure(hr));
+					return false;
+				}
+				com_initialized_here = SUCCEEDED(hr);
+				return true;
 			}
 
 			// Open a PDB session for the given module
@@ -498,21 +608,22 @@ namespace Crash
 
 				HRESULT hr = S_OK;
 
-				// Initialize COM
-				hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-				if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
-					auto error = print_hr_failure(hr);
-					logger::info("Failed to initialize COM library for dll {}+{:07X}\t{}", a_name, a_offset, error);
+				// The preloaded factory needs no COM, and initializing COM can wait on the loader lock.
+				if (!g_diaFactory && !initialize_com(a_name, a_offset)) {
 					return false;
 				}
-				com_initialized_here = SUCCEEDED(hr);
 
 				// Load DIA data source
 				auto* msdia_dll = L"Data/SKSE/Plugins/msdia140.dll";
-				hr = NoRegCoCreate(msdia_dll, CLSID_DiaSource, __uuidof(IDiaDataSource), (void**)&pSource);
+				hr = g_diaFactory ?
+				         g_diaFactory->CreateInstance(nullptr, __uuidof(IDiaDataSource), (void**)&pSource) :
+				         NoRegCoCreate(msdia_dll, CLSID_DiaSource, __uuidof(IDiaDataSource), (void**)&pSource);
 				if (FAILED(hr)) {
 					auto error = print_hr_failure(hr);
 					logger::info("Failed to manually load msdia140.dll for dll {}+{:07X}\t{}", a_name, a_offset, error);
+					if (g_avoidDllLoads || (g_diaFactory && !initialize_com(a_name, a_offset))) {
+						return false;
+					}
 
 					// Try registered copy
 					if (FAILED(hr = CoCreateInstance(CLSID_DiaSource, NULL, CLSCTX_INPROC_SERVER, __uuidof(IDiaDataSource), (void**)&pSource))) {
@@ -546,7 +657,7 @@ namespace Crash
 
 				// Build search paths
 				std::vector<std::string> searchPaths = { Crash::PDB::sPluginPath.data() };
-				if (symcacheValid.load(std::memory_order_acquire)) {
+				if (symcacheValid.load(std::memory_order_acquire) && !g_avoidDllLoads) {  // DIA loads symsrv.dll for "cache*"
 					searchPaths.push_back(fmt::format(fmt::runtime("cache*{}"s), symcache.c_str()));
 				}
 
@@ -600,11 +711,41 @@ namespace Crash
 			}
 		};
 
-		//https://stackoverflow.com/questions/68412597/determining-source-code-filename-and-line-for-function-using-visual-studio-pdb
-		std::string pdb_details(std::string_view a_name, uintptr_t a_offset)
+		[[nodiscard]] static CComPtr<IDiaSymbol> find_containing_function(IDiaSession* a_session, DWORD a_rva)
 		{
-			static std::mutex sync;
-			std::lock_guard l{ sync };
+			CComPtr<IDiaSymbol> function;
+			DWORD start = 0;
+			ULONGLONG length = 0;
+			if (a_session->findSymbolByRVA(a_rva, SymTagFunction, &function) != S_OK ||
+				function->get_relativeVirtualAddress(&start) != S_OK ||
+				function->get_length(&length) != S_OK ||
+				a_rva < start || a_rva - start >= length) {
+				return nullptr;
+			}
+			return function;
+		}
+
+		[[nodiscard]] static bool have_same_start(IDiaSymbol* a_lhs, IDiaSymbol* a_rhs)
+		{
+			DWORD lhsStart = 0;
+			DWORD rhsStart = 0;
+			return a_lhs->get_relativeVirtualAddress(&lhsStart) == S_OK &&
+			       a_rhs->get_relativeVirtualAddress(&rhsStart) == S_OK &&
+			       lhsStart == rhsStart;
+		}
+
+		//https://stackoverflow.com/questions/68412597/determining-source-code-filename-and-line-for-function-using-visual-studio-pdb
+		std::string pdb_details(std::string_view a_name, uintptr_t a_offset, bool a_isData)
+		{
+			if (g_lookupsDisabled) {
+				return {};
+			}
+			LookupScope scope;
+			static std::timed_mutex sync;
+			const auto lock = lock_for_lookup(sync);
+			if (!lock) {
+				return {};
+			}
 			std::string result;
 
 			// Use shared PDB session helper
@@ -632,34 +773,32 @@ namespace Crash
 			}
 
 			CComPtr<IDiaSymbol> publicSymbol;
-			if (session.pSession->findSymbolByRVA(rva, SymTagEnum::SymTagPublicSymbol, &publicSymbol) == S_OK) {
-				std::string publicResult;
-				processSymbol(publicSymbol, session.pSession, rva, a_name, a_offset, publicResult);
+			const bool hasPublicSymbol = session.pSession->findSymbolByRVA(rva, SymTagEnum::SymTagPublicSymbol, &publicSymbol) == S_OK;
+			const auto function = a_isData ? CComPtr<IDiaSymbol>{} : find_containing_function(session.pSession, rva);
+			// A file-local function has no public symbol, so the nearest one names a different function.
+			if (function && !(hasPublicSymbol && have_same_start(publicSymbol, function))) {
+				return processSymbol(function, session.pSession, rva, a_name, a_offset, result);
+			}
 
-				// Log the public result (already demangled in processSymbol)
-				logger::info("Public symbol found for {}+{:07X}: {}", a_name, a_offset, publicResult);
-
-				DWORD privateRva;
-				CComPtr<IDiaSymbol> privateSymbol;
-				if (publicSymbol->get_targetRelativeVirtualAddress(&privateRva) == S_OK &&
-					session.pSession->findSymbolByRVA(privateRva, SymTagEnum::SymTagFunction, &privateSymbol) == S_OK) {
-					std::string privateResult;
-					processSymbol(privateSymbol, session.pSession, privateRva, a_name, a_offset, privateResult);
-
-					// Log the private result (already demangled in processSymbol)
-					logger::info("Private symbol found for {}+{:07X}: {}", a_name, a_offset, privateResult);
-
-					// Combine results
-					if (Settings::GetSingleton()->GetDebug().verbosePdbOutput && !privateResult.empty() && !publicResult.empty() && privateResult != publicResult) {
-						result = fmt::format("{} => {}", publicResult, privateResult);
-					} else if (publicResult.empty()) {
-						result = privateResult;
-					} else {
-						result = publicResult;
+			if (hasPublicSymbol) {
+				if (a_isData) {
+					BOOL isCode = FALSE;
+					DWORD start = 0;
+					ULONGLONG length = 0;
+					publicSymbol->get_code(&isCode);
+					publicSymbol->get_relativeVirtualAddress(&start);
+					publicSymbol->get_length(&length);
+					if (isCode || rva >= start + length) {
+						return result;
 					}
-				} else {
-					result = publicResult;
 				}
+				DWORD targetRva = 0;
+				if (publicSymbol->get_targetRelativeVirtualAddress(&targetRva) == S_OK) {
+					if (const auto target = find_containing_function(session.pSession, targetRva)) {
+						return processSymbol(target, session.pSession, targetRva, a_name, a_offset, result);
+					}
+				}
+				processSymbol(publicSymbol, session.pSession, rva, a_name, a_offset, result);
 			} else {
 				logger::info("No public symbol found for {}+{:07X}", a_name, a_offset);
 			}
@@ -669,8 +808,15 @@ namespace Crash
 
 		std::string pdb_function_parameters(std::string_view a_name, uintptr_t a_offset)
 		{
-			static std::mutex sync;
-			std::lock_guard l{ sync };
+			if (g_lookupsDisabled) {
+				return {};
+			}
+			LookupScope scope;
+			static std::timed_mutex sync;
+			const auto lock = lock_for_lookup(sync);
+			if (!lock) {
+				return {};
+			}
 			std::string result;
 
 			// Use shared PDB session helper
@@ -682,8 +828,8 @@ namespace Crash
 			const auto rva = static_cast<DWORD>(a_offset);
 			HRESULT hr = S_OK;
 
-			CComPtr<IDiaSymbol> funcSymbol;
-			if (FAILED(hr = session.pSession->findSymbolByRVA(rva, SymTagFunction, &funcSymbol)) || !funcSymbol) {
+			const auto funcSymbol = find_containing_function(session.pSession, rva);
+			if (!funcSymbol) {
 				return result;
 			}
 

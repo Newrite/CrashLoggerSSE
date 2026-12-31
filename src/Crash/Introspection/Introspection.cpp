@@ -30,9 +30,32 @@
 #include "RE/T/TESObjectCELL.h"
 #include "RE/T/TESWorldSpace.h"
 
+namespace Crash::Introspection::detail
+{
+	// Returns where the object's details are already printed, or an empty string after recording the current position for them.
+	[[nodiscard]] std::string describe_once(const void* a_ptr);
+	void forget_description(const void* a_ptr);
+}
+
 namespace Crash::Introspection::SSE
 {
 	using filter_results = std::vector<std::pair<std::string, std::string>>;
+
+	template <class Filter>
+	void add_nested(filter_results& a_results, std::string_view a_key, std::string a_value, const void* a_ptr, int a_tabDepth, Filter a_filter)
+	{
+		const auto where = detail::describe_once(a_ptr);
+		a_results.emplace_back(
+			fmt::format("{:\t>{}}{}"sv, "", a_tabDepth, a_key),
+			where.empty() ? std::move(a_value) : fmt::format("See {}"sv, where));
+		if (where.empty()) {
+			const auto count = a_results.size();
+			a_filter(a_results, a_ptr, a_tabDepth + 1);
+			if (a_results.size() == count) {
+				detail::forget_description(a_ptr);
+			}
+		}
+	}
 
 	[[nodiscard]] std::string quoted(std::string_view a_str)
 	{
@@ -86,7 +109,8 @@ namespace Crash::Introspection::SSE
 				std::string handleString;
 				if (a_skyrimVm) {
 					RE::BSFixedString handle;
-					a_skyrimVm->GetVMRuntimeData().handlePolicy.ConvertHandleToString(obj->GetHandle(), handle);
+					const auto& handlePolicy = const_cast<RE::SkyrimVM*>(a_skyrimVm)->GetVMRuntimeData().handlePolicy;
+					static_cast<const RE::BSScript::IObjectHandlePolicy&>(handlePolicy).ConvertHandleToString(obj->GetHandle(), handle);
 					if (handle.c_str() && handle[0]) {
 						handleString = handle.c_str();
 					}
@@ -235,6 +259,121 @@ namespace Crash::Introspection::SSE
 							"{} ({:02})"sv,
 							formTypeName, std::to_underlying(formType)));
 			} catch (...) {}
+		}
+	};
+
+	class TESPackage
+	{
+	public:
+		using value_type = RE::TESPackage;
+
+		static void filter(
+			filter_results& a_results,
+			const void* a_ptr, int tab_depth = 0) noexcept
+		{
+			const auto package = static_cast<const value_type*>(a_ptr);
+			if (!package)
+				return;
+
+			TESForm<RE::TESPackage>::filter(a_results, a_ptr, tab_depth);
+
+			try {
+				const auto packType = package->packData.packType.get();
+				a_results.emplace_back(
+					fmt::format("{:	>{}}Package Type"sv, "", tab_depth),
+					fmt::format("{} ({})"sv, magic_enum::enum_name(packType), std::to_underlying(packType)));
+			} catch (...) {}
+
+			try {
+				const auto procedureType = package->procedureType.get();
+				a_results.emplace_back(
+					fmt::format("{:	>{}}Procedure Type"sv, "", tab_depth),
+					fmt::format("{} ({})"sv, magic_enum::enum_name(procedureType), std::to_underlying(procedureType)));
+			} catch (...) {}
+
+			try {
+				if (const auto quest = package->ownerQuest) {
+					a_results.emplace_back(
+						fmt::format("{:	>{}}Owner Quest"sv, "", tab_depth),
+						"---");
+					TESForm<RE::TESQuest>::filter(a_results, quest, tab_depth + 1);
+				}
+			} catch (...) {}
+
+			try {
+				const auto packType = package->packData.packType.get();
+				if (packType == RE::PACKAGE_TYPE::kPackage || packType == RE::PACKAGE_TYPE::kPackageTemplate)
+					filter_data_inputs(a_results, static_cast<const RE::TESCustomPackageData*>(package->data), tab_depth);
+			} catch (...) {}
+		}
+
+	private:
+		static constexpr std::size_t MAX_DATA_INPUTS = 32;
+
+		[[nodiscard]] static std::string rtti_class_name(const void* a_object)
+		{
+			const auto vtable = *reinterpret_cast<const std::uintptr_t* const*>(a_object);
+			const auto& module = REL::Module::get();
+			const auto inSegment = [&](const void* a_ptr, REL::Segment::Name a_segment) {
+				const auto segment = module.segment(a_segment);
+				const auto address = reinterpret_cast<std::uintptr_t>(a_ptr);
+				return address >= segment.address() && address < segment.address() + segment.size();
+			};
+			if (!inSegment(vtable, REL::Segment::rdata))
+				return {};
+
+			const auto col = reinterpret_cast<const RE::RTTI::CompleteObjectLocator*>(vtable[-1]);
+			if (!inSegment(col, REL::Segment::rdata))
+				return {};
+
+			const auto typeDesc = reinterpret_cast<const RE::RTTI::TypeDescriptor*>(module.base() + col->typeDescriptor.offset());
+			if (!inSegment(typeDesc, REL::Segment::data))
+				return {};
+
+			std::string_view name = typeDesc->mangled_name();
+			constexpr std::string_view prefix = ".?AV";
+			constexpr std::string_view suffix = "@@";
+			if (name.starts_with(prefix))
+				name.remove_prefix(prefix.size());
+			if (name.ends_with(suffix))
+				name.remove_suffix(suffix.size());
+			return std::string{ name };
+		}
+
+		static void filter_data_inputs(
+			filter_results& a_results,
+			const RE::TESCustomPackageData* a_data, int tab_depth)
+		{
+			if (!a_data)
+				return;
+
+			const auto& list = a_data->data;
+			if (!list.data || !list.uids)
+				return;
+
+			const std::size_t count = list.dataSize;
+			for (std::size_t i = 0; i < std::min(count, MAX_DATA_INPUTS); ++i) {
+				try {
+					const auto entry = list.data[i];
+					if (!entry)
+						continue;
+
+					std::string value = rtti_class_name(entry);
+					try {
+						const auto& typeName = entry->GetTypeName();
+						if (typeName.c_str() && typeName.c_str()[0])
+							value = fmt::format("{} (type {})"sv, value, typeName.c_str());
+					} catch (...) {}
+
+					a_results.emplace_back(
+						fmt::format("{:	>{}}Data Input {}"sv, "", tab_depth, list.uids[i]),
+						SSE::quoted(value));
+				} catch (...) {}
+			}
+			if (count > MAX_DATA_INPUTS)
+				a_results.emplace_back(
+					fmt::format("{:	>{}}Data Inputs"sv, "", tab_depth),
+					fmt::format("{} total, first {} shown"sv, count, MAX_DATA_INPUTS));
 		}
 	};
 
@@ -541,26 +680,14 @@ namespace Crash::Introspection::SSE
 								tab_depth),
 							quoted(filename));
 					if (auto owner = userdata->GetOwner()) {
-						a_results.emplace_back(
-							fmt::format(
-								"{:\t>{}}Checking Owner"sv,
-								"",
-								tab_depth),
-							"-----"sv);
-						TESForm<RE::TESForm>::filter(a_results, owner, tab_depth + 1);
+						add_nested(a_results, "Checking Owner"sv, "-----", owner, tab_depth, TESForm<RE::TESForm>::filter);
 					}
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking User Data"sv,
-							"",
-							tab_depth),
-						"-----"sv);
-					TESObjectREFR::filter(a_results, userdata, tab_depth + 1);
+					add_nested(a_results, "Checking User Data"sv, "-----", userdata, tab_depth, TESObjectREFR::filter);
 				}
 			} catch (...) {}
 			try {
 				const auto objectRefr = RE::TESObjectREFR::FindReferenceFor3D((RE::NiAVObject*)a_ptr);
-				if (objectRefr) {
+				if (objectRefr && objectRefr != object->GetUserData()) {
 					const auto objectref = objectRefr->GetObjectReference();
 					const auto filename = objectref && objectref->As<RE::TESModel>() ? objectref->As<RE::TESModel>()->GetModel() : ""sv;
 					if (!filename.empty())
@@ -570,13 +697,7 @@ namespace Crash::Introspection::SSE
 								"",
 								tab_depth),
 							quoted(filename));
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking TESObjectREFR"sv,
-							"",
-							tab_depth),
-						"{}"sv);
-					TESObjectREFR::filter(a_results, objectRefr, tab_depth + 1);
+					add_nested(a_results, "Checking TESObjectREFR"sv, "-----", objectRefr, tab_depth, TESObjectREFR::filter);
 				}
 			} catch (...) {}
 			// Texture introspection for BSGeometry objects
@@ -675,14 +796,7 @@ namespace Crash::Introspection::SSE
 				const auto parent = object->parent;
 				const auto parentIndex = object->parentIndex;
 				if (parent) {
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking Parent"sv,
-							"",
-							tab_depth),
-						fmt::format(
-							"{}"sv, parentIndex));
-					filter(a_results, parent, tab_depth + 1);
+					add_nested(a_results, "Checking Parent"sv, fmt::format("{}"sv, parentIndex), parent, tab_depth, filter);
 				}
 			} catch (...) {}
 		}
@@ -1175,13 +1289,7 @@ namespace Crash::Introspection::SSE
 										tab_depth),
 									quoted(entity->name.data()));
 							if (entity->GetUserData()) {
-								a_results.emplace_back(
-									fmt::format(
-										"{:\t>{}}Checking User Data"sv,
-										"",
-										tab_depth),
-									"-----"sv);
-								TESObjectREFR::filter(a_results, entity->GetUserData(), tab_depth + 1);
+								add_nested(a_results, "Checking User Data"sv, "-----", entity->GetUserData(), tab_depth, TESObjectREFR::filter);
 							}
 						}
 					}
@@ -1267,21 +1375,9 @@ namespace Crash::Introspection::SSE
 								"",
 								tab_depth),
 							quoted(filename));
-					a_results.emplace_back(
-						fmt::format(
-							"{:\t>{}}Checking User Data"sv,
-							"",
-							tab_depth),
-						"-----"sv);
-					TESObjectREFR::filter(a_results, userdata, tab_depth + 1);
+					add_nested(a_results, "Checking User Data"sv, "-----", userdata, tab_depth, TESObjectREFR::filter);
 					if (auto owner = userdata->GetOwner()) {
-						a_results.emplace_back(
-							fmt::format(
-								"{:\t>{}}Checking Owner"sv,
-								"",
-								tab_depth),
-							"-----"sv);
-						TESForm<RE::TESForm>::filter(a_results, owner, tab_depth + 1);
+						add_nested(a_results, "Checking Owner"sv, "-----", owner, tab_depth, TESForm<RE::TESForm>::filter);
 					}
 				}
 			} catch (...) {}
@@ -1624,6 +1720,15 @@ namespace Crash::Introspection::SSE
 				return result;
 			}
 
+			// BSTCommonLLMessageQueue::head is private and Range() takes the queue lock,
+			// which the crashed thread may hold, so read the head at 0x18 without locking.
+			template <class Queue>
+			[[nodiscard]] auto queue_head(const Queue& a_queue) noexcept
+			{
+				using node_t = RE::BSTFreeListElem<RE::BSScript::Internal::FunctionMessage>;
+				return *reinterpret_cast<node_t* const*>(reinterpret_cast<const std::byte*>(&a_queue) + 0x18);
+			}
+
 			// Shared helper to traverse a FunctionMessage queue and format summaries
 			[[nodiscard]] std::string format_function_message_queue(
 				RE::BSTFreeListElem<RE::BSScript::Internal::FunctionMessage>* head,
@@ -1709,7 +1814,7 @@ namespace Crash::Introspection::SSE
 
 					try {
 						constexpr std::size_t MAX_MESSAGES = 3;
-						auto messageSummary = format_function_message_queue(object->funcMsgQueue.head, MAX_MESSAGES, tab_depth);
+						auto messageSummary = format_function_message_queue(queue_head(object->funcMsgQueue), MAX_MESSAGES, tab_depth);
 						if (!messageSummary.empty() && messageSummary != "\n"s) {
 							if (object->uiWaitingFunctionMessages > MAX_MESSAGES) {
 								messageSummary += fmt::format("{:\t>{}}... ({} more)\n"sv, "", tab_depth, object->uiWaitingFunctionMessages - MAX_MESSAGES);
@@ -1759,11 +1864,11 @@ namespace Crash::Introspection::SSE
 						try {
 							a_results.emplace_back(
 								fmt::format("{:\t>{}}Head"sv, "", tab_depth),
-								fmt::format("0x{:X}"sv, reinterpret_cast<std::uintptr_t>(queue->head)));
+								fmt::format("0x{:X}"sv, reinterpret_cast<std::uintptr_t>(queue_head(*queue))));
 						} catch (...) {}
 
 						constexpr std::size_t MAX_MESSAGES = 5;
-						auto messageSummary = format_function_message_queue(queue->head, MAX_MESSAGES, tab_depth);
+						auto messageSummary = format_function_message_queue(queue_head(*queue), MAX_MESSAGES, tab_depth);
 						if (!messageSummary.empty() && messageSummary != "\n"s) {
 							a_results.emplace_back(
 								fmt::format("{:\t>{}}Queued Messages"sv, "", tab_depth),
@@ -2003,6 +2108,63 @@ namespace Crash::Introspection::SSE
 		};
 	};
 
+	class CellLoaderTask
+	{
+	public:
+		using value_type = RE::CellLoaderTask;
+
+		static void filter(
+			filter_results& a_results,
+			const void* a_ptr, int tab_depth = 0) noexcept
+		{
+			const auto object = static_cast<const value_type*>(a_ptr);
+			if (!object)
+				return;
+			try {
+				const auto& data = const_cast<value_type*>(object)->GetRuntimeData();
+				a_results.emplace_back(
+					fmt::format("{:	>{}}Cell Coordinates"sv, "", tab_depth),
+					fmt::format("({}, {})", data.x, data.y));
+				a_results.emplace_back(
+					fmt::format("{:	>{}}Interior"sv, "", tab_depth),
+					fmt::format("{}", data.interior));
+				a_results.emplace_back(
+					fmt::format("{:	>{}}State"sv, "", tab_depth),
+					fmt::format("{}", data.state));
+				if (data.world)
+					TESForm<RE::TESForm>::filter(a_results, data.world, tab_depth + 1);
+				if (data.cell)
+					TESForm<RE::TESObjectCELL>::filter(a_results, data.cell, tab_depth + 1);
+			} catch (...) {}
+		};
+	};
+
+	class AddCellGrassTask
+	{
+	public:
+		using value_type = RE::AddCellGrassTask;
+
+		static void filter(
+			filter_results& a_results,
+			const void* a_ptr, int tab_depth = 0) noexcept
+		{
+			const auto object = static_cast<const value_type*>(a_ptr);
+			if (!object)
+				return;
+			try {
+				const auto& data = const_cast<value_type*>(object)->GetRuntimeData();
+				a_results.emplace_back(
+					fmt::format("{:	>{}}Cell Coordinates"sv, "", tab_depth),
+					fmt::format("({}, {})", data.x, data.y));
+				a_results.emplace_back(
+					fmt::format("{:	>{}}Cancelled"sv, "", tab_depth),
+					fmt::format("{}", data.cancel));
+				if (data.cell)
+					TESForm<RE::TESObjectCELL>::filter(a_results, data.cell, tab_depth + 1);
+			} catch (...) {}
+		};
+	};
+
 	class ExtraTextDisplayData
 	{
 	public:
@@ -2069,7 +2231,7 @@ namespace Crash::Introspection::SSE
 					auto& objectRef = currentStackFrame->self;
 					if (objectRef.IsObject()) {
 						auto objectHandle = objectRef.GetObject().get()->GetHandle();
-						handlePolicy.ConvertHandleToString(objectHandle, objectInstanceString);
+						static_cast<const RE::BSScript::IObjectHandlePolicy&>(handlePolicy).ConvertHandleToString(objectHandle, objectInstanceString);
 						const auto handleString = std::string{ objectInstanceString };
 						const auto paranStart = handleString.find("(");
 						const auto paranEnd = handleString.rfind(")");
@@ -2272,16 +2434,17 @@ namespace Crash::Introspection::SSE
 			} catch (...) {}
 
 			try {
-				const auto bRunning = object->bRunning;
-				const auto bProcessing = object->bProcessing;
-				const auto bShutDown = object->bShutDown;
+				const auto& runtime = object->GetServingThreadRuntimeData();
+				const auto bRunning = runtime.bRunning;
+				const auto bProcessing = runtime.bProcessing;
+				const auto bShutDown = runtime.bShutDown;
 				a_results.emplace_back(
 					fmt::format("{:\t>{}}Status"sv, "", tab_depth),
 					fmt::format("Running={}, Processing={}, ShutDown={}", bRunning, bProcessing, bShutDown));
 			} catch (...) {}
 
 			try {
-				const auto states = object->states;
+				const auto states = object->GetServingThreadRuntimeData().states;
 				std::string stateStr;
 				for (int i = 0; i < 2; ++i) {
 					const auto state = states[i];
@@ -2527,23 +2690,46 @@ namespace Crash::Introspection
 		struct SeenObjectInfo
 		{
 			std::string result;
-			std::size_t first_seen_pos;
-			std::string first_seen_label;  // Store the label string to avoid recalculation issues across blocks. Must be initialized at the same time as first_seen_pos to ensure consistency.
+			std::string first_seen_label;  // Identifies the slot across passes, which split the stack into different blocks
 			bool is_game_object;           // True for polymorphic game objects, false for void* with module info
 		};
-		static std::unordered_map<const void*, SeenObjectInfo> seen_objects;
-		static std::mutex seen_objects_mutex;  // Protects seen_objects from race conditions
-		static std::function<std::string(size_t)> label_generator;
-		static thread_local std::size_t current_analysis_pos = 0;
-		static std::size_t total_backfill_count = 0;
-		static bool backfill_logged_this_crash = false;
 
-		// Generate a label for the current position
-		// Uses label_generator if available, otherwise falls back to address string
-		// Uses thread_local current_analysis_pos so each thread gets its own position; overall thread-safety depends on label_generator
-		[[nodiscard]] inline std::string generate_current_label(const void* a_ptr)
+		struct AnalysisState
 		{
-			return label_generator ? label_generator(current_analysis_pos) : fmt::format("0x{:X}", reinterpret_cast<std::uintptr_t>(a_ptr));
+			std::unordered_map<const void*, SeenObjectInfo> seen_objects;
+			std::unordered_map<const void*, std::string> described_objects;
+			std::function<std::string(size_t)> label_generator;
+			std::size_t current_analysis_pos = 0;
+			std::size_t total_backfill_count = 0;
+			bool backfill_logged_this_crash = false;
+		};
+
+		[[nodiscard]] AnalysisState& analysis_state()
+		{
+			static thread_local AnalysisState state;
+			return state;
+		}
+
+		[[nodiscard]] std::string generate_current_label()
+		{
+			const auto& state = analysis_state();
+			return state.label_generator(state.current_analysis_pos);
+		}
+
+		std::string describe_once(const void* a_ptr)
+		{
+			auto& state = analysis_state();
+			const auto seen = state.seen_objects.find(a_ptr);
+			if (seen != state.seen_objects.end() && seen->second.is_game_object && !seen->second.result.empty()) {
+				return seen->second.first_seen_label;
+			}
+			const auto [it, inserted] = state.described_objects.try_emplace(a_ptr, generate_current_label());
+			return inserted ? ""s : it->second;
+		}
+
+		void forget_description(const void* a_ptr)
+		{
+			analysis_state().described_objects.erase(a_ptr);
 		}
 
 		// Check if a demangled type name is a game-relevant object
@@ -2559,6 +2745,10 @@ namespace Crash::Introspection
 			}
 			if (demangled.starts_with("_")) {
 				// Internal implementation classes
+				return false;
+			}
+			if (demangled.starts_with("NiT") && demangled.find('<') != std::string_view::npos) {
+				// Containers such as NiTObjectArray<...>, which carry no details of their own
 				return false;
 			}
 			// Game-relevant types typically start with known prefixes
@@ -2600,7 +2790,7 @@ namespace Crash::Introspection
 			{
 				// Check if this address was already introspected as a known object
 				{
-					std::lock_guard<std::mutex> lock(seen_objects_mutex);
+					auto& seen_objects = analysis_state().seen_objects;
 					auto it = seen_objects.find(_ptr);
 					if (it != seen_objects.end() && !it->second.result.empty()) {
 						return it->second.result;  // Return the full object information
@@ -2609,29 +2799,18 @@ namespace Crash::Introspection
 
 				if (_module) {
 					const auto address = reinterpret_cast<std::uintptr_t>(_ptr);
-					const auto pdbDetails = Crash::PDB::pdb_details(_module->path(), address - _module->address());
-					const auto assembly = _module->assembly((const void*)address);
-					std::string result;
+					const bool isCode = Modules::is_executable(_ptr);
+					const auto pdbDetails = Crash::PDB::pdb_details(_module->path(), address - _module->address(), !isCode);
+					auto result = fmt::format("(void* -> {}+{:07X}"sv, _module->name(), address - _module->address());
+					if (isCode)
+						result += fmt::format("\t{}"sv, _module->assembly(_ptr));
 					if (!pdbDetails.empty())
-						result = fmt::format(
-							"(void* -> {}+{:07X}\t{} | {})"sv,
-							_module->name(),
-							address - _module->address(),
-							assembly,
-							pdbDetails);
-					else
-						result = fmt::format(
-							"(void* -> {}+{:07X}\t{})"sv,
-							_module->name(),
-							address - _module->address(),
-							assembly);
+						result += fmt::format(" | {}"sv, pdbDetails);
+					result += ')';
 
 					// Store in seen_objects to prevent duplicate introspection
 					// Mark as NOT a game object (just a void* with module info)
-					{
-						std::lock_guard<std::mutex> lock(seen_objects_mutex);
-						seen_objects.try_emplace(_ptr, result, current_analysis_pos, generate_current_label(_ptr), false);
-					}
+					analysis_state().seen_objects.try_emplace(_ptr, result, generate_current_label(), false);
 					return result;
 				} else {
 					return "(void*)"s;
@@ -2670,18 +2849,17 @@ namespace Crash::Introspection
 
 				// Check if this address was already introspected
 				if (_ptr) {
-					// Determine if this is a game object before acquiring the lock
 					const std::string demangled = demangled_name();
 					bool is_game_obj = is_game_relevant_type(demangled);
 
 					// Use check-and-reserve pattern
 					{
-						std::lock_guard<std::mutex> lock(seen_objects_mutex);
-						auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ result, current_analysis_pos, generate_current_label(_ptr), is_game_obj });
+						const auto label = generate_current_label();
+						auto [it, inserted] = analysis_state().seen_objects.try_emplace(_ptr, SeenObjectInfo{ result, label, is_game_obj });
 
 						if (!inserted) {
 							// If we're at the same position where it was first seen, return the stored result
-							if (current_analysis_pos == it->second.first_seen_pos) {
+							if (label == it->second.first_seen_label) {
 								return it->second.result;
 							}
 
@@ -2721,22 +2899,17 @@ namespace Crash::Introspection
 
 			[[nodiscard]] std::string name() const
 			{
-				std::size_t reserved_pos = 0;
-				bool was_inserted = false;
-
 				// Use check-and-reserve pattern to prevent re-entrancy
 				{
-					std::lock_guard<std::mutex> lock(seen_objects_mutex);
-					auto [it, inserted] = seen_objects.try_emplace(_ptr, SeenObjectInfo{ "", current_analysis_pos, generate_current_label(_ptr), true });
-					was_inserted = inserted;
-					reserved_pos = current_analysis_pos;
+					const auto label = generate_current_label();
+					auto [it, inserted] = analysis_state().seen_objects.try_emplace(_ptr, SeenObjectInfo{ "", label, true });
 
 					if (!inserted) {
 						// Object already exists (either being processed or completed)
 
 						// If we're at the same position where it was first seen, return the stored result
 						// (This happens on the second analysis pass for printing)
-						if (current_analysis_pos == it->second.first_seen_pos && !it->second.result.empty()) {
+						if (label == it->second.first_seen_label && !it->second.result.empty()) {
 							return it->second.result;
 						}
 
@@ -2744,7 +2917,7 @@ namespace Crash::Introspection
 						auto poly_name = _poly.get_formatted_name();
 
 						if (it->second.result.empty()) {
-							// Being processed by another thread or recursively - return placeholder
+							// Being processed recursively - return placeholder
 							return fmt::format("({}) See {}", poly_name, it->second.first_seen_label);
 						} else {
 							// Already completed - return cross-reference
@@ -2821,13 +2994,14 @@ namespace Crash::Introspection
 				// FormType and Flags are kept as expanded fields but deduplicated (keep first only).
 				// Multiple filter matches in the base-class hierarchy (e.g. NavMesh + TESForm)
 				// can emit the same fields more than once.
+				const auto typeName = SSE::quoted(_poly.demangled_name());
 				std::vector<bool> remove(xInfo.size(), false);
 				bool seenFormType = false, seenFlags = false;
 				for (std::size_t i = 0; i < xInfo.size(); ++i) {
 					const auto& key = xInfo[i].first;
 					const auto& val = xInfo[i].second;
-					// Always strip root-level FormID and File (shown in header)
-					if (key == "FormID" || key == "File")
+					// Always strip root-level fields shown in the header
+					if (key == "FormID" || key == "File" || (key == "RTTIName" && val == typeName))
 						remove[i] = true;
 					// Deduplicate FormType and Flags — keep only the first occurrence
 					else if (key == "FormType") {
@@ -2873,7 +3047,7 @@ namespace Crash::Introspection
 
 				// Update the reserved slot with the complete result
 				{
-					std::lock_guard<std::mutex> lock(seen_objects_mutex);
+					auto& seen_objects = analysis_state().seen_objects;
 					auto it = seen_objects.find(_ptr);
 					if (it != seen_objects.end()) {
 						it->second.result = result;
@@ -2887,6 +3061,7 @@ namespace Crash::Introspection
 		private:
 			static constexpr auto FILTERS = frozen::make_map({
 				std::make_pair(".?AULooseFileStreamBase@?A0x5f338b68@BSResource@@"sv, SSE::BSResource::LooseFileStreamBase::filter),
+				std::make_pair(".?AVAddCellGrassTask@@"sv, SSE::AddCellGrassTask::filter),
 				std::make_pair(".?AVActorKnowledge@@"sv, SSE::ActorKnowledge::filter),
 				std::make_pair(".?AVBGSLocation@@"sv, SSE::BGSLocation::filter),
 				std::make_pair(".?AVBSCullingProcess@@"sv, SSE::BSCullingProcess::filter),
@@ -2894,6 +3069,7 @@ namespace Crash::Introspection
 				std::make_pair(".?AVBSShader@@"sv, SSE::BSShader::filter),
 				std::make_pair(".?AVBSShaderMaterial@@"sv, SSE::BSShaderMaterial::filter),
 				std::make_pair(".?AVBSShaderProperty@@"sv, SSE::BSShaderProperty::filter),
+				std::make_pair(".?AVCellLoaderTask@@"sv, SSE::CellLoaderTask::filter),
 				std::make_pair(".?AVCharacter@@"sv, SSE::TESForm<RE::Character>::filter),
 				std::make_pair(".?AVCodeTasklet@Internal@BSScript@@"sv, SSE::CodeTasklet::filter),
 				std::make_pair(".?AVCombatNavmeshSearch@@"sv, SSE::CombatNavmeshSearch::filter),
@@ -2930,6 +3106,7 @@ namespace Crash::Introspection
 				std::make_pair(".?AVTESFullName@@"sv, SSE::TESFullName::filter),
 				std::make_pair(".?AVTESNPC@@"sv, SSE::TESForm<RE::TESNPC>::filter),
 				std::make_pair(".?AVTESObjectCELL@@"sv, SSE::TESForm<RE::TESObjectCELL>::filter),
+				std::make_pair(".?AVTESPackage@@"sv, SSE::TESPackage::filter),
 				std::make_pair(".?AVTESObjectREFR@@"sv, SSE::TESObjectREFR::filter),
 				std::make_pair(".?AVTESQuest@@"sv, SSE::TESQuest::filter),
 				std::make_pair(".?AVTESRegionDataSound@@"sv, SSE::TESRegionDataSound::filter),
@@ -3190,10 +3367,7 @@ namespace Crash::Introspection
 
 	void reset_analysis_state() noexcept
 	{
-		std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
-		detail::seen_objects.clear();
-		detail::backfill_logged_this_crash = false;
-		detail::total_backfill_count = 0;
+		detail::analysis_state() = {};
 	}
 
 	std::vector<std::string> analyze_data(
@@ -3201,21 +3375,25 @@ namespace Crash::Introspection
 		std::span<const module_pointer> a_modules,
 		std::function<std::string(size_t)> a_label_generator)
 	{
-		detail::label_generator = a_label_generator;
+		auto& state = detail::analysis_state();
+		state.label_generator = std::move(a_label_generator);
 		std::vector<std::string> results;
 		results.resize(a_data.size());
-		std::for_each(
-			std::execution::par_unseq,
-			a_data.begin(),
-			a_data.end(),
-			[&](auto& a_val) {
-				const auto pos = std::addressof(a_val) - a_data.data();
-				detail::current_analysis_pos = static_cast<std::size_t>(pos);
-				const auto result = detail::analyze_integer(a_val, a_modules);
+		// Serial on purpose: a fault on a pool worker escapes the handler and hangs it, and new threads cannot
+		// start while the loader lock is held or the process is exiting.
+		for (std::size_t pos = 0; pos < a_data.size(); ++pos) {
+			state.current_analysis_pos = pos;
+			try {
+				const auto result = detail::analyze_integer(a_data[pos], a_modules);
 				results[pos] = std::visit(
 					[](const auto& a_analysis) { return a_analysis.name(); },
 					result);
-			});
+			} catch (...) {
+				results[pos] = "<analysis failed>"s;
+				std::erase_if(state.seen_objects, [](const auto& a_entry) { return a_entry.second.result.empty(); });
+				std::erase_if(state.described_objects, [label = detail::generate_current_label()](const auto& a_entry) { return a_entry.second == label; });
+			}
+		}
 		return results;
 	}
 }
@@ -3224,6 +3402,7 @@ void Crash::Introspection::backfill_void_pointers(std::vector<std::string>& a_re
 {
 	assert(a_results.size() == a_addresses.size());
 
+	auto& state = detail::analysis_state();
 	for (std::size_t i = 0; i < a_results.size(); ++i) {
 		auto& result = a_results[i];
 		std::size_t addr = a_addresses[i];
@@ -3231,19 +3410,19 @@ void Crash::Introspection::backfill_void_pointers(std::vector<std::string>& a_re
 		// Only process entries that are still void* pointers (not already replaced)
 		if (result.starts_with("(void*")) {
 			// Check if this address points to a known object
-			auto it = detail::seen_objects.find(reinterpret_cast<const void*>(addr));
-			if (it != detail::seen_objects.end()) {
+			auto it = state.seen_objects.find(reinterpret_cast<const void*>(addr));
+			if (it != state.seen_objects.end()) {
 				// Replace with full object information
 				result = it->second.result;
-				++detail::total_backfill_count;
+				++state.total_backfill_count;
 			}
 		}
 	}
 
 	// Log the backfill statistics (only once per crash)
-	if (!detail::backfill_logged_this_crash && detail::total_backfill_count > 0) {
-		logger::info("Backfilled {} void* pointers with known object information across all analysis", detail::total_backfill_count);
-		detail::backfill_logged_this_crash = true;
+	if (!state.backfill_logged_this_crash && state.total_backfill_count > 0) {
+		logger::info("Backfilled {} void* pointers with known object information across all analysis", state.total_backfill_count);
+		state.backfill_logged_this_crash = true;
 	}
 }
 
@@ -3251,7 +3430,19 @@ bool Crash::Introspection::was_introspected(const void* a_ptr) noexcept
 {
 	// Return true ONLY if the object is a game object (polymorphic type)
 	// Exclude void* pointers with module info (those are not game objects)
-	std::lock_guard<std::mutex> lock(detail::seen_objects_mutex);
-	auto it = detail::seen_objects.find(a_ptr);
-	return it != detail::seen_objects.end() && it->second.is_game_object;
+	const auto& seen_objects = detail::analysis_state().seen_objects;
+	auto it = seen_objects.find(a_ptr);
+	return it != seen_objects.end() && it->second.is_game_object;
 }
+
+#if defined(__clang__) && defined(_MSC_VER) && defined(_MSVC_STL_VERSION)
+// Clang-cl with /EHa leaves these MSVC STL variant-storage destructors undefined.
+namespace std
+{
+	template class _Variant_storage_<false, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::F4Polymorphic, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::Polymorphic, Crash::Introspection::detail::F4Polymorphic, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+	template class _Variant_storage_<false, Crash::Introspection::detail::Pointer, Crash::Introspection::detail::Polymorphic, Crash::Introspection::detail::F4Polymorphic, Crash::Introspection::detail::String, Crash::Introspection::detail::HeapPointer>;
+}
+#endif

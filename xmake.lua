@@ -13,7 +13,7 @@ includes(path.join(get_config("commonlib_path") or os.getenv("COMMONLIBSSE_NG_PA
     "extern/CommonLibSSE-NG", "xmake.lua"))
 
 set_project("CrashLogger")
-set_version("1.27.0")
+set_version("1.29.5")
 set_defaultmode("releasedbg")
 set_languages("c++23")
 set_plat("windows")
@@ -98,7 +98,7 @@ target("CrashLogger")
         set_policy("build.optimization.lto", true)
         add_ldflags("/OPT:REF", "/OPT:ICF")
     end
-    add_syslinks("dbghelp", "winhttp", "advapi32", "diaguids")
+    add_syslinks("dbghelp", "winhttp", "advapi32", "bcrypt", "diaguids")
     on_load(function(target)
         import("detect.sdks.find_vstudio")
         local installations = find_vstudio()

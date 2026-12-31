@@ -75,6 +75,10 @@ jobs:
         env:
           BUILD_MODE: ${{ inputs.mode }}
         run: |
+          xmake build -y ReportFilesTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "build/windows/x64/$env:BUILD_MODE/ReportFilesTests.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           xmake build -y MemorySelectionTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "build/windows/x64/$env:BUILD_MODE/MemorySelectionTests.exe"

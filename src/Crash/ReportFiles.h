@@ -57,7 +57,9 @@ namespace Crash::Reports
 		if (limit <= 0)
 			return {};
 
-		const auto prefix = current.filename().native().starts_with(L"crash-") ? L"crash-" : L"threaddump-";
+		const auto name = current.filename();
+		const auto prefix = name.native().starts_with(L"crash-") ? L"crash-" :
+		                    name.native().starts_with(L"freezedump-") ? L"freezedump-" : L"threaddump-";
 		const auto extension = current.extension();
 		if ((extension != L".log" && extension != L".dmp") || !matches(current.filename().native(), prefix, extension.native()))
 			return std::make_error_code(std::errc::invalid_argument);

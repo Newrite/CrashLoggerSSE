@@ -18,7 +18,7 @@ SKSE/SKSEVR plugin that generates crash logs when the game Just Works™.
 
 ## Building
 ```powershell
-git clone --recurse-submodules https://github.com/alandtse/CrashLoggerSSE.git
+git clone --branch codex/xmake --recurse-submodules https://github.com/Newrite/CrashLoggerSSE.git
 cd CrashLoggerSSE
 xmake f -y -m releasedbg
 xmake build -y
@@ -31,15 +31,15 @@ xmake build -y
 ```
 
 The path is saved locally by xmake. `COMMONLIBSSE_NG_PATH` can also supply its default.
-Dependencies are installed automatically; vcpkg is not required. CLibUtil and VMAware
-use the same pinned commits as the previous build.
+Dependencies are installed automatically. This branch pins CommonLibSSE-NG 19.0.0,
+CLibUtil 1.5.1 and VMAware 2.8.2.
 
 The default runtime set supports SE, AE and VR. Use `releasedbg` for optimized code
 with PDB symbols, or `debug` for a developer build. Xbyak support is always enabled
 for the model demand tracker. The MSVC runtime is dynamic (`/MD`, `/MDd` in debug).
 
 Build outputs are in `build/windows/x64/releasedbg/`, including
-`CrashLogger_1.27.0.7z`. The archive contains `SKSE/Plugins/CrashLogger.dll`, its PDB
+`CrashLogger_1.29.5.7z`. The archive contains `SKSE/Plugins/CrashLogger.dll`, its PDB
 and `msdia140.dll`, plus `CrashLoggerDumpWriter.exe`. Files are also copied into `contrib/Distribution/PluginRelease/`
 (`PluginDebug/` for debug builds).
 
@@ -134,8 +134,16 @@ Full Dump Include Mapped Memory = false
 Max Minidumps = 1
 ```
 
-Enable the first toggle for crashes, or the second for the thread dump hotkey
-(`Ctrl+Shift+F12`). `Dump Mode` applies to both; invalid values fall back to `mini`.
+Enable the first toggle for crashes, or the second for both the thread dump hotkey
+(`Ctrl+Shift+F12`) and automatic freeze reports. Invalid modes fall back to `mini`.
+Freeze detection is enabled by default. Set `Enable Freeze Detection = false` in
+`[Debug]` to disable it. The default thresholds are 45 seconds when idle and
+300 seconds when busy. The logger prunes `freezedump-`, `threaddump-` and
+`crash-` files independently.
+
+The crash watchdog allows up to 30 minutes for the full dump writer and gives
+subsequent analysis a fresh 120 seconds. If another thread blocks the Windows
+loader lock, the logger skips launching the writer and records why in the log.
 
 * `mini` captures thread contexts/stacks, handles, process/thread information,
   module headers and executable code sections, plus the memory map. It also
@@ -170,8 +178,8 @@ If Windows cannot resolve the handle, the log records the error and the configur
 path is used. Names include the process ID after the timestamp to separate clients
 that crash in the same second. Retention recognizes both naming formats.
 
-`Max Minidumps` is applied after successful writes, separately for `crash-` and
-`threaddump-` files. Set it to `0` to disable this dump-count cleanup; removing old
+`Max Minidumps` applies after successful writes to each report type separately.
+Set it to `0` to disable this dump-count cleanup. Removing old
 text logs via `Max Crash Logs` still removes their associated dump files.
 
 ### Object and ExtraData investigation

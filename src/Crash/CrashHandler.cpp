@@ -483,8 +483,8 @@ namespace Crash
 					return "<file read failed>";
 				}
 
-				DWORD dwHashLen = 32;  // Enough for SHA-256; MD5 returns 16 bytes.
-				BYTE hash[32];
+				DWORD dwHashLen = 64;  // Enough for SHA-512; MD5 returns 16 bytes.
+				BYTE hash[64];
 				if (!CryptGetHashParam(hHash, HP_HASHVAL, hash, &dwHashLen, 0)) {
 					const auto error = GetLastError();
 					CryptDestroyHash(hHash);
@@ -1003,7 +1003,7 @@ namespace Crash
 			for (const auto& mod : a_modules) {
 				const auto entry = fmt::format(fmt::runtime(format), mod->name(), mod->address());
 				if (Settings::GetSingleton()->GetDebug().moduleFileHashes) {
-					a_log.critical("{} | SHA256: {}", entry, get_file_hash(std::filesystem::path(mod->path()), CALG_SHA_256));
+					a_log.critical("{} | SHA512: {}", entry, get_file_hash(std::filesystem::path(mod->path()), CALG_SHA_512));
 				} else {
 					a_log.critical("{}", entry);
 				}

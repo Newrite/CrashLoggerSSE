@@ -90,13 +90,13 @@ The task runs only when Skyrim services its task queue; use it after loading a s
 
 ## Module file hashes
 
-The `MODULES` section includes each module's on-disk SHA-256 by default:
+The `MODULES` section includes each module's on-disk SHA-512 by default:
 
 ```text
-PathsOfEmpyrean.dll 0x7FFE49B30000 | SHA256: <64 hexadecimal characters>
+PathsOfEmpyrean.dll 0x7FFE49B30000 | SHA512: <128 hexadecimal characters>
 ```
 
-Compare it with `Get-FileHash -Algorithm SHA256 <path-to-dll>` to distinguish
+Compare it with `Get-FileHash -Algorithm SHA512 <path-to-dll>` to distinguish
 different builds with the same name/version. This hashes the file, not the loaded
 image (which may be relocated or patched). Unreadable files get an error marker;
 the remaining module entries are still printed. Set `Module File Hashes = false`

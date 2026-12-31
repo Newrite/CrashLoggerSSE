@@ -155,7 +155,7 @@ void Settings::Debug::Load(CSimpleIniA& a_ini)
 
 	get_value(a_ini, verbosePdbOutput, section, "Verbose PDB Output", ";Show full source paths, function return types, decorated symbol names and named parameter details.\n;false uses compact source paths and function signatures for readable call stacks. Default: false");
 
-	get_value(a_ini, moduleFileHashes, section, "Module File Hashes", ";Include SHA-256 file hashes in the MODULES list. Default: true\n;Hashes identify files on disk, not relocated/patched in-memory images.\n;Disable to avoid additional disk reads when generating a crash log.");
+	get_value(a_ini, moduleFileHashes, section, "Module File Hashes", ";Include SHA-512 file hashes in the MODULES list. Default: true\n;Hashes identify files on disk, not relocated/patched in-memory images.\n;Disable to avoid additional disk reads when generating a crash log.");
 
 	get_value(a_ini, enableTestCrash, section, "Enable Test Crash", ";Allow the explicit -SymbolTest diagnostic script to request an intentional crash.\n;Does not trigger a crash by itself. Default: false");
 
